@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.log
+# Do czasu decyzji Leo, czy te pliki mogą być publiczne:
+CLAUDE.md
+HISTORIA.md

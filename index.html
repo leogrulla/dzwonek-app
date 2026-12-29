@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; media-src 'self' blob:; connect-src wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://test.mosquitto.org:8081; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dzwonek</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E📞%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-phase="start">
+  <header>
+    <strong>Dzwonek</strong>
+    <span id="server" role="status"></span>
+  </header>
+
+  <main>
+    <form id="start" class="card" data-show="start">
+      <h1>Pogadajmy</h1>
+      <label for="name">Twoje imię</label>
+      <input id="name" maxlength="30" autocomplete="given-name" required>
+      <button class="go" type="submit">Wejdź</button>
+      <p id="unsupported" class="warning" hidden></p>
+    </form>
+
+    <section class="card" data-show="lobby">
+      <h1 id="peer-status">Czekam na drugą osobę</h1>
+      <button id="call" class="go big" type="button" disabled>Zadzwoń</button>
+      <div class="invite">
+        <p>Wyślij znajomemu ten link. Kto go ma, może wejść do rozmowy, więc nie wrzucaj go publicznie.</p>
+        <button id="copy" type="button">Kopiuj link</button>
+      </div>
+    </section>
+
+    <section class="card" data-show="outgoing">
+      <h1>Dzwonię: <span class="peer-name"></span></h1>
+      <button id="cancel" class="stop big" type="button">Anuluj</button>
+    </section>
+
+    <section class="card" data-show="incoming" role="alertdialog" aria-labelledby="incoming-title">
+      <h1 id="incoming-title">Dzwoni <span class="peer-name"></span></h1>
+      <div class="row">
+        <button id="decline" class="stop big" type="button">Odrzuć</button>
+        <button id="accept" class="go big" type="button">Odbierz</button>
+      </div>
+    </section>
+
+    <section id="talk" data-show="active">
+      <div class="stage" id="stage">
+        <video id="remote-screen" autoplay playsinline muted hidden></video>
+        <div id="voice-only">
+          <h1 class="peer-name"></h1>
+          <p id="call-state" role="status">Łączę…</p>
+          <p id="timer"></p>
+        </div>
+      </div>
+      <p id="screen-info" role="status"></p>
+      <p class="code" id="code-line" hidden>Kod bezpieczeństwa: <b id="code"></b><span> Przeczytajcie go sobie na głos. Jeśli jest inny, rozłączcie się.</span></p>
+      <div class="controls">
+        <button id="mute" type="button" aria-pressed="false">Wycisz</button>
+        <button id="share" type="button" aria-pressed="false">Udostępnij ekran</button>
+        <select id="quality" aria-label="Jakość ekranu">
+          <option value="4k">do 4K</option>
+          <option value="1080p">do 1080p</option>
+        </select>
+        <button id="fullscreen" type="button" hidden>Pełny ekran</button>
+        <button id="hangup" class="stop" type="button">Rozłącz</button>
+      </div>
+    </section>
+  </main>
+
+  <p id="toast" role="alert" hidden></p>
+  <audio id="remote-voice" autoplay></audio>
+  <audio id="remote-screen-sound" autoplay></audio>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
