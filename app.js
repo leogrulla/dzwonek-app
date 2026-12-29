@@ -155,7 +155,10 @@ function onHello(message) {
   const isNew = peer?.sid !== message.from;
   peer = { sid: message.from, tab: message.tab, name: String(message.name).slice(0, 30), lastSeen: Date.now() };
   $("server").textContent = "";
-  if (isNew) refresh();
+  if (isNew) {
+    hello(message.from); // żeby druga strona też zobaczyła nas od razu, a nie przy następnym powitaniu
+    refresh();
+  }
 }
 
 async function onPeer(message) {
@@ -168,13 +171,15 @@ async function onPeer(message) {
   if (message.type === "full" && !peer) return ($("server").textContent = "W tej rozmowie są już dwie osoby.");
   if (message.type === "ring") return message.from === peer?.sid && onRing(message);
   if (!call || message.call !== call.id || message.from !== call.peerSid) return;
-  await handlers[message.type]?.(message, call);
+  // Po zamknięciu połączenia Chrome nigdy nie kończy rozpoczętych operacji WebRTC, więc nie wolno na nie czekać.
+  if (Object.hasOwn(handlers, message.type)) await Promise.race([handlers[message.type](message, call), call.ended]);
 }
 
 /* ---------- dzwonienie i odbieranie ---------- */
 
 function newCall(id, role, phase) {
   call = { id, role, phase, peerSid: peer.sid, peerName: peer.name, nonce: randomId(), candidates: [], timers: {} };
+  call.ended = new Promise((resolve) => (call.end = resolve));
   return call;
 }
 
@@ -252,7 +257,7 @@ function activate(current) {
   current.phase = "active";
   $("call-state").textContent = "Łączę…";
   // Zapas na okno z prośbą o mikrofon po drugiej stronie.
-  current.timers.connect = setTimeout(() => hangUp("Nie udało się połączyć. Sieć jednej z osób blokuje bezpośrednie rozmowy. Spróbujcie na innym Wi-Fi albo na internecie z telefonu."), CONNECT_SECONDS * 1000);
+  current.timers.connect = setTimeout(() => hangUp(current.pc?.connectionState === "connected" ? "Rozmowa przerwana: nie udało się potwierdzić, że jest bezpieczna." : "Nie udało się połączyć. Sieć jednej z osób blokuje bezpośrednie rozmowy. Spróbujcie na innym Wi-Fi albo na internecie z telefonu."), CONNECT_SECONDS * 1000);
   refresh();
 }
 
@@ -273,6 +278,7 @@ function clearCall({ keepMicrophone = false } = {}) {
   if (!call) return;
   const old = call;
   call = null;
+  old.end();
   Object.values(old.timers).forEach((timer) => { clearTimeout(timer); clearInterval(timer); });
   if (!keepMicrophone) old.mic?.stop();
   old.screen?.getTracks().forEach((track) => track.stop());
@@ -338,7 +344,7 @@ const handlers = {
     clearTimeout(current.timers.ring);
     activate(current);
     const pc = createPeerConnection(current);
-    pc.addTransceiver(current.mic, { direction: "sendrecv" });
+    pc.addTransceiver("audio", { direction: "sendrecv" });
     pc.addTransceiver("video", { direction: "sendrecv" });
     pc.addTransceiver("audio", { direction: "sendrecv" });
     adoptTracks(current);
@@ -356,7 +362,6 @@ const handlers = {
     if (first) {
       adoptTracks(current);
       for (const transceiver of current.pc.getTransceivers()) transceiver.direction = "sendrecv";
-      await current.voice.sender.replaceTrack(current.mic);
     }
     await current.pc.setLocalDescription(await current.pc.createAnswer());
     if (current !== call) return;
@@ -401,11 +406,15 @@ async function showCode(current, parts) {
   if (current !== call) return;
   $("code").textContent = current.code;
   $("code-line").hidden = false;
+  // Mikrofon podłączamy dopiero teraz: nikt nie może słuchać, zanim obie osoby zobaczą kod.
+  await current.voice.sender.replaceTrack(current.mic);
+  if (current === call) onConnection(current);
 }
 
 function onConnection(current) {
   const { timers, pc } = current;
   if (pc.connectionState === "connected") {
+    if (!current.code) return;
     clearTimeout(timers.connect);
     clearTimeout(timers.restart);
     clearTimeout(timers.lost);
@@ -459,7 +468,7 @@ function toggleMute() {
 
 async function toggleScreen() {
   const current = call;
-  if (!current?.screenVideo) return;
+  if (!current?.code) return;
   if (current.screen) return stopScreen(current);
   const quality = SCREEN[$("quality").value];
   let stream;
@@ -524,7 +533,11 @@ async function enter(event) {
   room = await openRoom(location.hash.slice(1));
   try { localStorage.setItem("name", me.name); } catch { /* tryb prywatny */ }
   refresh();
-  connect();
+  // Pierwsze połączenie WebRTC potrafi zatrzymać Chrome na kilka sekund. Lepiej teraz niż po odebraniu.
+  setTimeout(() => {
+    new RTCPeerConnection().close();
+    connect();
+  }, 50);
 }
 
 function start() {

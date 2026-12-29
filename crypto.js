@@ -48,7 +48,7 @@ async function digest(...parts) {
 
 // Odcisk certyfikatu, którym WebRTC szyfruje głos i ekran. Musi być dokładnie jeden.
 export function fingerprint(sdp) {
-  const found = new Set([...sdp.matchAll(/^a=fingerprint:(.+?)\s*$/gm)].map((match) => match[1].toUpperCase()));
+  const found = new Set([...sdp.matchAll(/^a=fingerprint:(.+?)\s*$/gim)].map((match) => match[1].toUpperCase()));
   const [only] = found;
   if (found.size !== 1 || !/^SHA-256 ([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(only)) throw new Error("Nieprawidłowy odcisk certyfikatu");
   return only;

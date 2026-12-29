@@ -260,3 +260,35 @@ def test_mailbox_sees_only_ciphertext(pair, broker):
     everything = b"".join(broker.log)
     for word in (secret, b"Ziomek", b"fingerprint", b"candidate", b"127.0.0.1"):
         assert word not in everything
+
+
+def test_no_sound_without_security_code(pair):
+    """Podsłuchujący, który zataja „reveal”, nie może dostać głosu ani udawać trwającej rozmowy."""
+    leo, ziomek = pair
+    source = (Path(__file__).parent.parent / "app.js").read_text("utf-8")
+    assert source.count('send("reveal"') == 1
+    leo.route("**/app.js", lambda route: route.fulfill(
+        body=source.replace('send("reveal"', 'void ("reveal"'), content_type="text/javascript"))
+    leo.reload()
+    leo.click("text=Wejdź")
+    expect(leo.locator("#call")).to_be_enabled(timeout=15_000)
+    leo.click("#call")
+    ziomek.click("#accept")
+    ziomek.wait_for_timeout(5000)
+    assert ziomek.evaluate("window.pc.connectionState") == "connected"
+    expect(ziomek.locator("#call-state")).to_have_text("Łączę…")
+    assert received(leo, "audio", "totalAudioEnergy") < 0.0001
+
+
+def test_quick_hangups_do_not_freeze_the_page(pair):
+    leo, ziomek = pair
+    for delay in (0, 1, 3, 5, 10, 20, 40, 80):
+        leo.click("#call:enabled")
+        expect(ziomek.locator("#accept")).to_be_visible()
+        leo.evaluate("delay => new MutationObserver((_, o) => { if (document.body.dataset.phase === 'active') "
+                     "{ o.disconnect(); setTimeout(() => document.querySelector('#hangup').click(), delay); } })"
+                     ".observe(document.body, { attributes: true })", delay)
+        ziomek.click("#accept")
+        for page in pair:
+            expect(page.locator("body")).to_have_attribute("data-phase", "lobby", timeout=8000)
+    connect(leo, ziomek)
