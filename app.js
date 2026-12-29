@@ -1,7 +1,7 @@
-import { createChat } from "./chat.js";
+import { createChat, previewKind } from "./chat.js";
 import { commitment, fingerprint, isSecret, openRoom, randomId, safetyCode } from "./crypto.js";
 import { Mailbox } from "./mqtt.js";
-import { COLORS, paintAvatar, save, settings } from "./settings.js";
+import { AVATARS, COLORS, icon, paintAvatar, save, settings } from "./settings.js";
 import { SOUNDBOARD, context, effect, ring, stopRinging, unlock } from "./sounds.js";
 
 const $ = (id) => document.getElementById(id);
@@ -26,7 +26,8 @@ let room; // klucz i numer pokoju z linku
 let mailboxes = [];
 let farewell; // gotowe, zaszyfrowane pożegnanie: przy zamykaniu karty nie ma już czasu szyfrować
 let peer = null; // { sid, tab, name, color, lastSeen } drugiej osoby, gdy jest na stronie
-let lastPeer = { name: "", color: 1 }; // ostatnio widziana osoba, do podpisów
+let lastPeer = { name: "", color: 1, avatar: 0 }; // ostatnio widziana osoba, do podpisów
+let face = null; // własny obrazek drugiej osoby: { id, data }
 let call = null; // trwająca rozmowa albo dzwonienie
 let sequence = 0;
 const seen = new Map(); // numery odebranych wiadomości od każdego nadawcy: usuwa kopie i odtworzone nagrania
@@ -46,26 +47,15 @@ function tabId() {
 let received = 0;
 let unread = 0;
 
-function icon(name, label) {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-  svg.setAttribute("class", "icon");
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", label);
-  use.setAttribute("href", `#i-${name}`);
-  svg.append(use);
-  return svg;
-}
-
 function refresh() {
   const phase = room ? call?.phase ?? "lobby" : "start";
   const inCall = phase === "active";
   const theirs = call?.remote ?? {};
   document.body.dataset.phase = phase;
-  const people = { me: { name: settings.name, color: settings.color }, peer: lastPeer };
-  for (const [who, { name, color }] of Object.entries(people)) {
-    for (const node of document.querySelectorAll(`[data-name="${who}"]`)) node.textContent = name || "Znajomy";
-    for (const node of document.querySelectorAll(`[data-avatar="${who}"]`)) paintAvatar(node, name, color);
+  const people = { me: settings, peer: lastPeer };
+  for (const [who, person] of Object.entries(people)) {
+    for (const node of document.querySelectorAll(`[data-name="${who}"]`)) node.textContent = person.name || "Znajomy";
+    for (const node of document.querySelectorAll(`[data-avatar="${who}"]`)) paintAvatar(node, person);
     const state = who === "me" ? me : theirs;
     const flags = [];
     if (state.deaf) flags.push(["ear-off", "Ogłuszenie"]);
@@ -73,9 +63,18 @@ function refresh() {
     for (const node of document.querySelectorAll(`[data-flags="${who}"]`)) node.replaceChildren(...flags.map(([name, label]) => icon(name, label)));
   }
   $("member-peer").classList.toggle("away", !peer && !inCall);
-  $("peer-note").textContent = inCall ? (theirs.screen ? "Udostępnia ekran" : "W rozmowie") : peer ? "Jest w kanale" : "Nieobecny";
+  const note = (screen) => (screen ? "Streamuje" : inCall ? "W rozmowie" : "Online");
+  $("peer-note").textContent = peer || inCall ? note(theirs.screen) : "Offline";
+  $("me-note").textContent = note(me.screen);
+  $("member-peer").classList.toggle("streaming", theirs.screen === true);
+  $("member-me").classList.toggle("streaming", me.screen);
+  // Pasek pod obrazem należy do tego, kto streamuje.
+  const host = me.screen && !theirs.screen ? "me" : "peer";
+  paintAvatar($("bar-avatar"), people[host]);
+  $("bar-avatar").classList.toggle("on-air", me.screen || theirs.screen === true);
+  $("bar-title").textContent = theirs.screen ? `${lastPeer.name} streamuje ekran` : me.screen ? "Streamujesz ekran" : `Rozmowa z: ${lastPeer.name}`;
   $("peer-status").textContent = peer ? `${peer.name} jest na miejscu` : "Czekam na drugą osobę";
-  $("lobby-hint").textContent = peer ? "Zadzwoń albo napisz na czacie." : "Wyślij znajomemu link. Gdy go otworzy, zobaczysz go tutaj.";
+  $("lobby-hint").textContent = peer ? "Zadzwoń albo napisz na czacie." : "Wyślij znajomemu link. Gdy go otworzy, pojawi się tutaj.";
   $("call").disabled = !peer;
   if (!inCall) $("call-state").textContent = { outgoing: "Dzwonię…", incoming: "Ktoś dzwoni" }[phase] ?? "Poza rozmową";
 
@@ -139,7 +138,7 @@ function send(type, body = {}, to = peer?.sid ?? null) {
   sending = sending.then(async () => publish(await data));
 }
 
-const hello = (to) => send("hello", { name: settings.name, color: settings.color, tab: me.tab, call: call?.id }, to);
+const hello = (to) => send("hello", { name: settings.name, color: settings.color, avatar: settings.avatar, imageId: settings.imageId, tab: me.tab, call: call?.id }, to);
 
 async function connect() {
   farewell = await pack("gone", {}, null);
@@ -192,13 +191,22 @@ function onHello(message) {
   const known = peer;
   const name = String(message.name).slice(0, 30);
   const color = COLORS[message.color] ? message.color : 0;
-  peer = { sid: message.from, tab: message.tab, name, color, lastSeen: Date.now() };
+  const avatar = message.avatar === -1 || AVATARS[message.avatar] ? message.avatar : 0;
+  const imageId = String(message.imageId).slice(0, 20);
+  // Obrazek jest za duży na każde powitanie, więc prosimy o niego raz, a gdyby nie doszedł, przy następnym powitaniu.
+  if (avatar === -1 && face?.id !== imageId) send("want-face", {}, message.from);
+  peer = { sid: message.from, tab: message.tab, name, color, avatar, imageId, lastSeen: Date.now() };
   $("server").textContent = "";
   if (known?.sid !== peer.sid) {
     hello(message.from); // żeby druga strona też zobaczyła nas od razu, a nie przy następnym powitaniu
     chat.resend();
-  } else if (known.name === name && known.color === color) return;
-  lastPeer = { name, color };
+  } else if (known.name === name && known.color === color && known.avatar === avatar && known.imageId === imageId) return;
+  showPeer();
+}
+
+function showPeer() {
+  const { name, color, avatar, imageId } = peer;
+  lastPeer = { name, color, avatar, image: face?.id === imageId ? face.data : "" };
   refresh();
   chat.render();
 }
@@ -213,6 +221,12 @@ async function onPeer(message) {
   if (message.type === "full" && !peer) return ($("server").textContent = "W tym kanale są już dwie osoby.");
   if (message.from !== peer?.sid) return;
   if (message.type === "chat") return chat.receive(message.data);
+  if (message.type === "want-face") return settings.avatar === -1 && send("face", { id: settings.imageId, data: settings.image });
+  if (message.type === "face") {
+    if (message.id !== peer.imageId || typeof message.data !== "string" || message.data.length > 40_000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(message.data)) return;
+    face = { id: message.id, data: message.data };
+    return showPeer();
+  }
   if (message.type === "ring") return onRing(message);
   if (!call || message.call !== call.id || message.from !== call.peerSid) return;
   // Po zamknięciu połączenia Chrome nigdy nie kończy rozpoczętych operacji WebRTC, więc nie wolno na nie czekać.
@@ -228,7 +242,10 @@ const chat = createChat({
     if (call?.code && call.control?.readyState === "open") call.control.send(JSON.stringify({ type: "chat", data }));
     else if (peer) send("chat", { data });
   },
+  filesReady,
   onFiles: sendFiles,
+  maxFile: MAX_FILE,
+  toast,
   onIncoming() {
     if (settings.chatOpen && !document.hidden) return;
     unread++;
@@ -565,12 +582,16 @@ function onControl(data, current) {
 
 /* ---------- pliki ---------- */
 
+function filesReady() {
+  // Stan od drugiej osoby dowodzi, że ma już kod i przyjmie plik.
+  if (call?.code && call.remote.muted !== undefined && call.files.readyState === "open") return true;
+  toast("Pliki idą bezpośrednio do znajomego, więc wyślesz je w trakcie rozmowy. Zadzwoń i kliknij Wyślij jeszcze raz.");
+  return false;
+}
+
 function sendFiles(files) {
   const current = call;
-  // Stan od drugiej osoby dowodzi, że ma już kod i przyjmie plik.
-  if (!current?.code || current.remote.muted === undefined || current.files.readyState !== "open") return toast("Pliki można wysyłać w trakcie rozmowy, bo idą bezpośrednio do znajomego.");
   for (const file of files) {
-    if (!file.size || file.size > MAX_FILE) { toast(`„${file.name}” jest pusty albo większy niż 100 MB.`); continue; }
     const id = randomId();
     chat.addFile({ id, mine: true, name: file.name, size: file.size, type: file.type, done: 0 });
     current.fileQueue = current.fileQueue.then(() => sendFile(current, file, id)).catch(() => {
@@ -619,8 +640,8 @@ function onFileData(data, current) {
   current.incoming = null;
   tell({ type: "file", id: file.id, ok: file.done === file.size });
   if (file.done > file.size) return chat.updateFile(file.id, { failed: true });
-  // Typ podany przez drugą stronę nadajemy tylko obrazkom. Reszta to zwykłe pobieranie.
-  const type = /^image\/(png|jpeg|gif|webp)$/.test(file.type) ? file.type : "application/octet-stream";
+  // Typ podany przez drugą stronę nadajemy tylko temu, co umiemy bezpiecznie pokazać. Reszta to zwykłe pobieranie.
+  const type = previewKind(file.type) ? file.type : "application/octet-stream";
   chat.updateFile(file.id, { url: URL.createObjectURL(new Blob(file.parts, { type })) });
 }
 
@@ -911,6 +932,7 @@ async function openSettings() {
   for (const key of ["noise", "echo", "gain", "pushToTalk", "sounds"]) $(`set-${key}`).checked = settings[key];
   showTalkKey();
   showColors();
+  showAvatars();
   $("settings").showModal();
   await listDevices();
 }
@@ -938,9 +960,46 @@ function showColors() {
     node.setAttribute("aria-label", `Kolor ${i + 1}`);
     node.setAttribute("aria-pressed", String(i === settings.color));
     node.style.setProperty("--avatar", color);
-    node.addEventListener("click", () => { save({ color: i }); showColors(); profileChanged(); });
+    node.addEventListener("click", () => { save({ color: i }); showColors(); showAvatars(); profileChanged(); });
     return node;
   }));
+}
+
+function showAvatars() {
+  const options = AVATARS.map(([, name], i) => [name, { color: settings.color, avatar: i }]);
+  if (settings.image) options.push(["Własny obrazek", { ...settings, avatar: -1 }]);
+  $("avatars").replaceChildren(...options.map(([name, person]) => {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.className = "avatar";
+    node.title = name;
+    node.setAttribute("aria-label", name);
+    node.setAttribute("aria-pressed", String(person.avatar === settings.avatar));
+    paintAvatar(node, person);
+    node.addEventListener("click", () => { save({ avatar: person.avatar }); showAvatars(); profileChanged(); });
+    return node;
+  }));
+}
+
+// Zmniejszamy do kwadratu 160 px, żeby obrazek szybko doszedł do znajomego. Przy okazji znikają dane typu miejsce zrobienia zdjęcia.
+async function ownAvatar({ target }) {
+  const [file] = target.files;
+  target.value = "";
+  if (!file) return;
+  try {
+    const picture = await createImageBitmap(file);
+    const side = Math.min(picture.width, picture.height);
+    const canvas = Object.assign(document.createElement("canvas"), { width: 160, height: 160 });
+    const pen = canvas.getContext("2d");
+    pen.fillStyle = COLORS[settings.color];
+    pen.fillRect(0, 0, 160, 160);
+    pen.drawImage(picture, (picture.width - side) / 2, (picture.height - side) / 2, side, side, 0, 0, 160, 160);
+    save({ avatar: -1, image: canvas.toDataURL("image/jpeg", 0.85), imageId: randomId(8) });
+  } catch {
+    return toast("Tego pliku nie da się użyć jako awatara. Wybierz zdjęcie PNG lub JPG.");
+  }
+  showAvatars();
+  profileChanged();
 }
 
 function profileChanged() {
@@ -950,6 +1009,7 @@ function profileChanged() {
 }
 
 async function changeSetting({ target }) {
+  if (!target.id.startsWith("set-")) return;
   const key = target.id.replace("set-", "");
   if (key === "name") {
     if (!target.value.trim()) return;
@@ -1089,6 +1149,8 @@ function start() {
   $("start").addEventListener("submit", enter);
   $("share-dialog").addEventListener("change", changeStream);
   $("settings").addEventListener("change", changeSetting);
+  $("own-avatar").addEventListener("click", () => $("avatar-file").click());
+  $("avatar-file").addEventListener("change", ownAvatar);
   $("settings").addEventListener("close", () => { stopMicTest(); choosingKey = false; });
   $("remote-screen").addEventListener("dblclick", clicks.fullscreen);
   addEventListener("keydown", onKey);

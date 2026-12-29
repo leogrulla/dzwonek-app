@@ -1,6 +1,8 @@
 // Ustawienia zapamiętywane tylko w tej przeglądarce.
 const DEFAULTS = {
-  name: "", color: Math.floor(Math.random() * 8), // losowy na start, żeby dwie osoby zwykle różniły się kolorem
+  name: "",
+  // Losowe na start, żeby dwie osoby zwykle się różniły. Awatar -1 to własny obrazek zapisany w `image`.
+  color: Math.floor(Math.random() * 8), avatar: Math.floor(Math.random() * 8), image: "", imageId: "",
   micId: "", speakerId: "", cameraId: "",
   echo: true, noise: true, gain: true,
   pushToTalk: false, talkKey: "Backquote",
@@ -25,9 +27,29 @@ export function save(changes) {
   try { localStorage.setItem("dzwonek", JSON.stringify(settings)); } catch { /* tryb prywatny */ }
 }
 
-export const COLORS = ["#e8a33d", "#e26d5c", "#d46fa8", "#9a7fe0", "#5f8fe8", "#3da9b8", "#46a86b", "#8a94a3"];
+export const COLORS = ["#5cc8ff", "#3b8cff", "#4be1e0", "#8fb0ff", "#c3e4ff", "#ffd24a", "#ff8f6b", "#7ee2a8"];
+export const AVATARS = [["pierog", "Pieróg"], ["ogor", "Ogór"], ["golab", "Gołąb"], ["skarpeta", "Skarpeta"], ["szop", "Szop"], ["kaktus", "Kaktus"], ["czajnik", "Czajnik"], ["tost", "Tost"]];
 
-export function paintAvatar(node, name, color) {
-  node.textContent = [...(name || "?").trim()][0]?.toUpperCase() ?? "?";
+export function paintAvatar(node, { color, avatar, image }) {
+  const source = avatar === -1 && image ? image : `avatars/${(AVATARS[avatar] ?? AVATARS[0])[0]}.svg`;
   node.style.setProperty("--avatar", COLORS[color] ?? COLORS[0]);
+  if (node.firstChild?.src === new URL(source, document.baseURI).href) return;
+  const picture = new Image();
+  picture.src = source;
+  picture.alt = "";
+  picture.draggable = false;
+  node.replaceChildren(picture);
+}
+
+export function icon(name, label) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  svg.setAttribute("class", "icon");
+  if (label) {
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", label);
+  } else svg.setAttribute("aria-hidden", "true");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
 }

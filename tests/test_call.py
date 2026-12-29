@@ -398,6 +398,7 @@ def test_file_arrives_unchanged_and_camera_works(pair):
     connect(leo, ziomek)
     data = bytes(range(256)) * 12_000
     leo.set_input_files("#file", {"name": "notatki.bin", "mimeType": "text/html", "buffer": data})
+    leo.click("#send")
     with ziomek.expect_download(timeout=20_000) as download:
         ziomek.click(".file .download")
     assert Path(download.value.path()).read_bytes() == data
@@ -455,6 +456,7 @@ def test_unreadable_file_does_not_spoil_the_next_one(pair, tmp_path):
     leo.evaluate("() => { const real = File.prototype.slice; File.prototype.slice = function (...a) "
                  "{ if (this.name === 'zepsuty.txt') throw new Error('zmieniony'); return real.apply(this, a); }; }")
     leo.set_input_files("#file", [str(tmp_path / name) for name in files])
+    leo.click("#send")
     with ziomek.expect_download(timeout=20_000) as download:
         ziomek.click(".file .download")
     assert download.value.suggested_filename == "dobry.txt"
@@ -473,3 +475,41 @@ def test_stranger_cannot_jam_the_channel_with_a_huge_message(pair, broker):
 
     broker.call(flood())
     connect(leo, ziomek)
+
+
+def test_attachments_are_prepared_before_sending(pair):
+    leo, ziomek = pair
+    picture = leo.screenshot()
+    leo.click("#attach")
+    with leo.expect_file_chooser() as chooser:
+        leo.click("#attach-menu >> text=Zdjęcie lub film")
+    assert leo.get_attribute("#file", "accept") == "image/*,video/*"
+    chooser.value.set_files([{"name": name, "mimeType": "image/png", "buffer": picture} for name in ("a.png", "b.png")])
+    expect(leo.locator("#tray li")).to_have_count(2)
+    leo.click("#tray button[aria-label='Usuń: b.png']")
+    leo.fill("#message", "zobacz")
+    leo.click("#send")  # bez rozmowy nic nie znika
+    expect(leo.locator("#toast")).to_contain_text("w trakcie rozmowy")
+    expect(leo.locator("#tray li")).to_have_count(1)
+    connect(leo, ziomek)
+    leo.click("#send")
+    expect(leo.locator("#tray")).to_be_hidden()
+    expect(ziomek.locator("#messages .text")).to_have_text("zobacz")
+    ziomek.click(".picture")
+    expect(ziomek.locator("#viewer-image")).to_be_visible()
+    ziomek.click("#viewer >> text=Zamknij")
+    # Nowa wiadomość nie może przebudować starszych wierszy, bo przerwałaby odtwarzany film.
+    ziomek.evaluate("window.row = document.querySelector('.picture')")
+    leo.fill("#message", "druga")
+    leo.click("#send")
+    expect(ziomek.locator("#messages .text")).to_have_count(2)
+    assert ziomek.evaluate("row.isConnected")
+
+
+def test_own_avatar_reaches_the_friend(pair):
+    leo, ziomek = pair
+    assert "avatars/" in ziomek.get_attribute("#member-peer img", "src")
+    leo.click("#open-settings")
+    leo.set_input_files("#avatar-file", {"name": "ja.png", "mimeType": "image/png", "buffer": ziomek.screenshot()})
+    expect(ziomek.locator("#member-peer img")).to_have_attribute("src", re.compile("^data:image/jpeg"), timeout=10_000)
+    expect(leo.locator("#avatars button")).to_have_count(9)

@@ -47,10 +47,15 @@ muszą mieć otwartą stronę, żeby było słychać dzwonek.
   oraz `**pogrubienie**`, `*kursywa*`, `~~skreślenie~~` i kod w odwrotnych apostrofach.
 - Wiadomość wysłana do nieobecnej osoby ma dopisek „czeka na odbiorcę”. Dojdzie, gdy oboje będziecie mieć otwartą stronę.
 - Historia (do 300 wiadomości) zostaje w Twojej przeglądarce, zaszyfrowana kluczem z linku.
-- Pliki i obrazki do 100 MB, tylko w trakcie rozmowy, bo idą bezpośrednio. Można je przeciągnąć lub wkleić. Od otwarcia
+- Przycisk **+** pyta, co chcesz wysłać: zdjęcie lub film, muzykę, dokument albo inny plik. Okno wyboru pokazuje wtedy
+  tylko pasujące pliki. Pliki można też przeciągnąć na stronę albo wkleić.
+- Wybrane pliki (do 10 naraz, każdy do 100 MB) czekają nad polem pisania. Można któryś usunąć i dopisać wiadomość.
+- Zdjęcia, filmy i muzykę widać i słychać od razu na czacie, a zdjęcie można powiększyć. Resztę się pobiera.
+- Pliki wysyła się tylko w trakcie rozmowy, bo idą bezpośrednio. Od otwarcia
   strony można odebrać łącznie 1 GB. Odebrane pliki trzeba pobrać przed zamknięciem karty.
 - Osiem dźwięków (soundboard), które słyszą obie osoby.
-- Własne imię i kolor.
+- Awatar: na start losowa postać z własnej ekipy Dzwonka (Pieróg, Ogór, Gołąb, Skarpeta, Szop, Kaktus, Czajnik, Tost).
+  W ustawieniach można wybrać inną albo wgrać własny obrazek. Do tego własne imię i kolor.
 
 ## Dźwięk streama: co zaznaczyć
 
@@ -128,7 +133,9 @@ Czego to nie zabezpiecza:
 | `app.js` | obecność, dzwonienie, rozmowa, stream, kamera, pliki, ustawienia |
 | `chat.js` | czat i jego zaszyfrowana historia |
 | `sounds.js` | dzwonek, sygnały i soundboard, tworzone w przeglądarce bez plików dźwiękowych |
-| `settings.js` | ustawienia zapamiętywane w przeglądarce |
+| `settings.js` | ustawienia zapamiętywane w przeglądarce, lista awatarów i kolorów |
+| `avatars/` | osiem postaci narysowanych dla Dzwonka |
+| `fonts/` | czcionka Bricolage Grotesque i jej licencja (SIL OFL 1.1) |
 | `crypto.js` | szyfrowanie wiadomości i kod bezpieczeństwa |
 | `mqtt.js` | mały klient skrzynek wiadomości |
 | `tests/test_call.py` | testy z dwiema prawdziwymi przeglądarkami Chrome |

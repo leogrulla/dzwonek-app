@@ -1,12 +1,17 @@
 // Czat kanału: wiadomości, odpowiedzi, edycja, reakcje, pliki. Tekst nigdy nie trafia do HTML-a jako kod.
-import { paintAvatar, settings } from "./settings.js";
+import { COLORS, icon, paintAvatar, settings } from "./settings.js";
 import { randomId } from "./crypto.js";
 
 const MAX_TEXT = 4000;
 const MAX_MESSAGES = 300;
-const GROUP_MS = 5 * 60_000;
 const EMOJI = [..."😀😂🤣😊😍😘😎🤔🙄😴😭😡🥳🤯😱🤡💀👻👍👎👏🙏💪🤝👋✌🤞👀🧠❤🔥✨💯🎉🎮🏆⚽🍕🍺☕🚀⏰✅❌❓❗"];
-const PREVIEWS = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+// Tylko te rodzaje pokazujemy na czacie. Wszystko inne, także SVG i HTML, można wyłącznie pobrać.
+const PREVIEWS = {
+  image: ["image/png", "image/jpeg", "image/gif", "image/webp"],
+  video: ["video/mp4", "video/webm", "video/quicktime"],
+  audio: ["audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/wav", "audio/ogg", "audio/webm", "audio/flac"],
+};
+export const previewKind = (type) => Object.keys(PREVIEWS).find((kind) => PREVIEWS[kind].includes(type));
 const TOKENS = /```([\s\S]+?)```|`([^`\n]+)`|\*\*([\s\S]+?)\*\*|~~([\s\S]+?)~~|\*([^*\n]+)\*|(https?:\/\/[^\s<>"]+[^\s<>".,!?;:)\]])/;
 
 function element(tag, className, ...children) {
@@ -50,7 +55,7 @@ function format(text) {
 
 export const fileSize = (bytes) => (bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`);
 
-export function createChat({ deliver, onFiles, onIncoming, peerInfo }) {
+export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo, maxFile, toast }) {
   const $ = (id) => document.getElementById(id);
   let room;
   let messages = [];
@@ -155,20 +160,28 @@ export function createChat({ deliver, onFiles, onIncoming, peerInfo }) {
 
   function submit() {
     const text = $("message").value.trim().slice(0, MAX_TEXT);
+    const files = editing ? [] : tray.map(({ file }) => file);
     if (editing) {
       const message = find(editing);
       if (message && text && text !== message.text) {
         Object.assign(message, { text, edited: true, rev: message.rev + 1 });
         push(message);
       }
-    } else if (text) {
-      const message = { id: randomId(), mine: true, rev: 1, text, time: Date.now(), reply: replyTo, myReactions: [], theirReactions: [] };
-      messages.push(message);
-      push(message);
+    } else if (text || files.length) {
+      if (files.length && !filesReady()) return; // treść i pliki zostają w polu
+      if (text) say(text);
+      onFiles(files);
+      unstage(tray);
     } else return;
     resetComposer();
     atBottom = true;
     changed();
+  }
+
+  function say(text) {
+    const message = { id: randomId(), mine: true, rev: 1, text, time: Date.now(), reply: replyTo, myReactions: [], theirReactions: [] };
+    messages.push(message);
+    push(message);
   }
 
   function remove(message) {
@@ -203,31 +216,82 @@ export function createChat({ deliver, onFiles, onIncoming, peerInfo }) {
     if (bar) bar.value = message.file.done / message.file.size;
   }
 
+  function saveLink(file, className, ...content) {
+    const link = element("a", className, ...content);
+    link.href = file.url;
+    link.download = file.name;
+    return link;
+  }
+
+  function view(file) {
+    $("viewer-image").src = file.url;
+    $("viewer-image").alt = file.name;
+    Object.assign($("viewer-save"), { href: file.url, download: file.name });
+    $("viewer").showModal();
+  }
+
   function fileView(file) {
-    if (file.url && PREVIEWS.includes(file.type)) {
+    const kind = previewKind(file.type);
+    const about = element("div", "file-about", element("b", "", file.name), element("small", "", fileSize(file.size)));
+    const box = element("div", "file", element("span", "file-kind", extension(file.name)), about);
+    if (file.failed) about.append(element("small", "error", "Przesyłanie przerwane"));
+    else if (!file.url && file.done !== undefined) {
+      const bar = element("progress");
+      bar.value = file.done / file.size;
+      about.append(bar);
+    } else if (!file.url) about.append(element("small", "", "Plik był dostępny tylko w trakcie tamtej rozmowy"));
+    else if (kind === "image") {
       const image = element("img");
       image.src = file.url;
       image.alt = file.name;
-      image.addEventListener("load", () => atBottom && ($("messages").scrollTop = $("messages").scrollHeight));
-      const link = element("a", "picture", image);
-      link.href = file.url;
-      link.download = file.name;
-      link.title = `Pobierz: ${file.name}`;
-      return link;
-    }
-    const box = element("div", "file", element("b", "", file.name), element("small", "", fileSize(file.size)));
-    if (file.failed) box.append(element("small", "error", "Przesyłanie przerwane"));
-    else if (file.url && !file.mine) {
-      const link = element("a", "download", "Pobierz");
-      link.href = file.url;
-      link.download = file.name;
+      image.addEventListener("load", stick);
+      const open = button(`Powiększ: ${file.name}`, image, () => view(file));
+      open.className = "picture";
+      return open;
+    } else {
+      const link = saveLink(file, "download", icon("download"));
+      link.title = "Pobierz";
+      link.setAttribute("aria-label", `Pobierz: ${file.name}`);
       box.append(link);
-    } else if (file.done !== undefined && !file.url) {
-      const bar = element("progress");
-      bar.value = file.done / file.size;
-      box.append(bar);
-    } else if (!file.url) box.append(element("small", "", "Plik był dostępny tylko w trakcie tamtej rozmowy"));
+      if (kind) {
+        const player = element(kind);
+        Object.assign(player, { src: file.url, controls: true, preload: "metadata" });
+        player.addEventListener("loadedmetadata", stick);
+        return element("div", "player", player, box);
+      }
+    }
     return box;
+  }
+
+  const extension = (name) => (/\.([a-z0-9]{1,5})$/i.exec(name)?.[1] ?? "plik").toUpperCase();
+
+  /* ---------- pliki czekające na wysłanie ---------- */
+
+  let tray = [];
+
+  function stage(files) {
+    for (const file of files) {
+      if (!file.size || file.size > maxFile) toast(`„${file.name}” jest pusty albo większy niż 100 MB.`);
+      else if (tray.length >= 10) { toast("Naraz można wysłać 10 plików."); break; }
+      else tray.push({ file, url: previewKind(file.type) === "image" ? URL.createObjectURL(file) : "" });
+    }
+    drawTray();
+    $("message").focus();
+  }
+
+  function unstage(items) {
+    for (const { url } of items) if (url) URL.revokeObjectURL(url);
+    tray = tray.filter((item) => !items.includes(item));
+    drawTray();
+  }
+
+  function drawTray() {
+    $("tray").hidden = !tray.length;
+    $("tray").replaceChildren(...tray.map((item) => {
+      const thumb = item.url ? Object.assign(element("img"), { src: item.url, alt: "" }) : element("span", "file-kind", extension(item.file.name));
+      return element("li", "", thumb, element("span", "tray-name", item.file.name), element("small", "dim", fileSize(item.file.size)),
+        button(`Usuń: ${item.file.name}`, icon("close"), () => unstage([item])));
+    }));
   }
 
   /* ---------- lista ---------- */
@@ -240,27 +304,35 @@ export function createChat({ deliver, onFiles, onIncoming, peerInfo }) {
     frame ||= requestAnimationFrame(draw);
   }
 
+  const stick = () => atBottom && ($("messages").scrollTop = $("messages").scrollHeight);
+  let rows = new Map(); // gotowe wiersze: bez zmian zostają na miejscu, żeby nowa wiadomość nie przerywała filmu
+
   function draw() {
     frame = 0;
     const list = $("messages");
-    const items = [];
-    let previous;
+    const next = new Map();
+    let day;
     for (const message of messages) {
-      const day = new Date(message.time).toDateString();
-      if (!previous || new Date(previous.time).toDateString() !== day) {
-        items.push(element("li", "day", new Date(message.time).toLocaleDateString("pl-PL", { day: "numeric", month: "long" })));
-        previous = null;
+      const date = new Date(message.time);
+      if (date.toDateString() !== day) {
+        day = date.toDateString();
+        next.set(day, rows.get(day) ?? { node: element("li", "day", date.toLocaleDateString("pl-PL", { day: "numeric", month: "long" })) });
       }
-      const joined = previous && previous.mine === message.mine && message.time - previous.time < GROUP_MS && !message.reply;
-      items.push(row(message, joined));
-      previous = message;
+      const { name, color, avatar, image } = message.mine ? settings : peerInfo();
+      const key = JSON.stringify([message, message.reply && find(message.reply)?.text, name, color, avatar, image]);
+      const old = rows.get(message.id);
+      next.set(message.id, old?.key === key ? old : { key, node: row(message) });
     }
-    list.replaceChildren(...items);
+    rows = next;
+    const nodes = [...next.values()].map(({ node }) => node);
+    const keep = new Set(nodes);
+    for (const node of [...list.children]) if (!keep.has(node)) node.remove();
+    nodes.forEach((node, i) => list.children[i] !== node && list.insertBefore(node, list.children[i] ?? null));
     $("chat-empty").hidden = messages.length > 0;
-    if (atBottom) list.scrollTop = list.scrollHeight;
+    stick();
   }
 
-  function row(message, joined) {
+  function row(message) {
     const author = message.mine ? settings : peerInfo();
     const body = element("div", "body");
     const time = new Date(message.time).toLocaleTimeString("pl-PL", { hour: "2-digit", minute: "2-digit" });
@@ -268,8 +340,10 @@ export function createChat({ deliver, onFiles, onIncoming, peerInfo }) {
       const original = find(message.reply);
       body.append(element("p", "quote", original ? original.text.slice(0, 120) || original.file?.name || "Usunięta wiadomość" : "Starsza wiadomość"));
     }
-    if (!joined) body.append(element("p", "who", element("b", "", author.name || "Znajomy"), element("time", "", time)));
-    if (message.deleted) body.append(element("p", "text dim", "Wiadomość usunięta"));
+    const who = element("b", "who", author.name || "Znajomy");
+    who.style.setProperty("--nick", COLORS[author.color] ?? COLORS[0]);
+    body.append(element("time", "", time), who);
+    if (message.deleted) body.append(element("div", "text dim", "Wiadomość usunięta"));
     else if (message.file) body.append(fileView(message.file));
     else {
       const text = element("div", "text", format(message.text));
@@ -287,9 +361,9 @@ export function createChat({ deliver, onFiles, onIncoming, peerInfo }) {
         return chip;
       })));
     }
-    const avatar = element("span", joined ? "avatar ghost" : "avatar");
-    if (!joined) paintAvatar(avatar, author.name, author.color);
-    const item = element("li", joined ? "joined" : "", avatar, body);
+    const avatar = element("span", "avatar");
+    paintAvatar(avatar, author);
+    const item = element("li", "", avatar, body);
     item.dataset.id = message.id;
     if (!message.deleted) {
       const tools = element("div", "tools",
@@ -390,12 +464,39 @@ export function createChat({ deliver, onFiles, onIncoming, peerInfo }) {
     }
   });
   $("message").addEventListener("paste", (event) => {
-    if (event.clipboardData.files.length) { event.preventDefault(); onFiles(event.clipboardData.files); }
+    if (event.clipboardData.files.length) { event.preventDefault(); stage(event.clipboardData.files); }
   });
-  $("file").addEventListener("change", ({ target }) => { onFiles(target.files); target.value = ""; });
-  $("attach").addEventListener("click", () => $("file").click());
-  $("chat").addEventListener("dragover", (event) => event.preventDefault());
-  $("chat").addEventListener("drop", (event) => { event.preventDefault(); onFiles(event.dataTransfer.files); });
+  $("file").addEventListener("change", ({ target }) => { stage(target.files); target.value = ""; });
+  for (const choice of document.querySelectorAll("#attach-menu [data-accept]")) {
+    choice.addEventListener("click", () => {
+      $("attach-menu").hidePopover();
+      $("file").accept = choice.dataset.accept;
+      $("file").click();
+    });
+  }
+  $("attach-menu").addEventListener("beforetoggle", ({ newState }) => {
+    if (newState !== "open") return;
+    const place = $("attach").getBoundingClientRect();
+    $("attach-menu").style.left = `${Math.max(8, Math.min(place.left, innerWidth - 316))}px`;
+    $("attach-menu").style.bottom = `${innerHeight - place.top + 8}px`;
+  });
+  $("viewer").addEventListener("click", ({ target }) => target === $("viewer") && $("viewer").close());
+
+  // Pliki można upuścić gdziekolwiek na stronie. Bez tego przeglądarka otworzyłaby plik zamiast rozmowy.
+  let dropTimer;
+  addEventListener("dragover", (event) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    if (!room) return;
+    $("drop").hidden = false;
+    clearTimeout(dropTimer);
+    dropTimer = setTimeout(() => ($("drop").hidden = true), 300);
+  });
+  addEventListener("drop", (event) => {
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    if (room) stage(event.dataTransfer.files);
+  });
   $("clear-chat").addEventListener("click", () => {
     if (!confirm("Usunąć historię czatu z tej przeglądarki? U znajomego zostanie.")) return;
     release(messages);
