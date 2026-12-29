@@ -22,8 +22,8 @@ ARGS = [
 ]
 # Sztuczny ekran 4K: ruchomy obraz o wymiarach 3840x2160 zamiast okna wyboru ekranu.
 FAKE_SCREEN = """
-navigator.mediaDevices.getDisplayMedia = async (options) => {
-  window.askedFor = options.video;
+if (navigator.mediaDevices) navigator.mediaDevices.getDisplayMedia = async (options) => {
+  window.askedFor = options;
   const canvas = document.createElement('canvas');
   canvas.width = options.video.width.max; canvas.height = options.video.height.max;
   const pen = canvas.getContext('2d');
@@ -33,8 +33,13 @@ navigator.mediaDevices.getDisplayMedia = async (options) => {
     pen.fillStyle = '#123'; pen.font = '60px sans-serif';
     for (let y = 1; y < 30; y++) pen.fillText('Ekran 4K, linia ' + y + ' klatka ' + i, 40, y * 70);
     i++;
-  }, 100);
-  return canvas.captureStream(30);
+  }, 1000 / options.video.frameRate.max);
+  const stream = canvas.captureStream(options.video.frameRate.max);
+  if (!window.noStreamSound) {
+    const audio = new AudioContext(), tone = audio.createOscillator(), out = audio.createMediaStreamDestination();
+    tone.connect(out); tone.start(); stream.addTrack(out.stream.getAudioTracks()[0]);
+  }
+  return stream;
 };
 """
 
@@ -43,7 +48,7 @@ class Broker:
     """Lokalna skrzynka MQTT z prawdziwym WebSocketem i TLS. Udaje wszystkie publiczne skrzynki."""
 
     def __init__(self):
-        self.members, self.log = set(), []
+        self.members, self.locks, self.log = set(), {}, []
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
         self.port = self.call(self.start())
@@ -77,9 +82,11 @@ class Broker:
                     self.log.append(message.data)
                     # W dwóch kawałkach, bo prawdziwa sieć też może tak podzielić pakiet.
                     for member in list(self.members):
+                        # Blokada, żeby kawałki dwóch różnych wiadomości się nie przeplotły.
                         with contextlib.suppress(ConnectionError, RuntimeError):
-                            await member.send_bytes(message.data[:3])
-                            await member.send_bytes(message.data[3:])
+                            async with self.locks.setdefault(member, asyncio.Lock()):
+                                await member.send_bytes(message.data[:3])
+                                await member.send_bytes(message.data[3:])
         finally:
             self.members.discard(ws)
         return ws
@@ -129,7 +136,7 @@ def pair(site, broker):
         browsers = [playwright.chromium.launch(channel="chrome", args=ARGS + broker.chrome_args()) for _ in range(2)]
         pages = []
         for browser, name in zip(browsers, ("Leo", "Ziomek")):
-            page = browser.new_context(permissions=["microphone"]).new_page()
+            page = browser.new_context(permissions=["microphone", "camera"]).new_page()
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" and "WebSocket" not in m.text else None)
             page.add_init_script(FAKE_SCREEN)
@@ -156,6 +163,13 @@ def connect(leo, ziomek):
     ziomek.click("#accept")
     for page in (leo, ziomek):
         expect(page.locator("#call-state")).to_have_text("Rozmowa trwa", timeout=15_000)
+
+
+def share(page, fps="60", resolution="2160"):
+    page.click("#share")
+    page.check(f"[name=fps][value='{fps}']", force=True)
+    page.check(f"[name=resolution][value='{resolution}']", force=True)
+    page.click("#share-start")
 
 
 def received(page, kind, field):
@@ -191,12 +205,13 @@ def test_mute_silences_voice(pair):
 def test_screen_arrives_in_4k(pair):
     leo, ziomek = pair
     connect(leo, ziomek)
-    leo.click("#share")
+    share(leo)
     expect(ziomek.locator("#screen-info")).to_contain_text("3840×2160", timeout=30_000)
     assert ziomek.evaluate("document.querySelector('#remote-screen').videoWidth") == 3840
     leo.click("#share")
-    expect(ziomek.locator("#remote-screen")).to_be_hidden()
-    expect(ziomek.locator("#voice-only")).to_be_visible()
+    leo.click("#share-stop")
+    expect(ziomek.locator("#tile-screen")).to_be_hidden()
+    expect(ziomek.locator("#tile-peer")).to_be_visible()
 
 
 def test_decline_cancel_and_call_again(pair):
@@ -248,7 +263,7 @@ def test_third_person_is_told_the_room_is_full(pair, broker):
     third.goto(leo.url)
     third.fill("#name", "Obcy")
     third.click("text=Wejdź")
-    expect(third.locator("#server")).to_have_text("W tej rozmowie są już dwie osoby.", timeout=10_000)
+    expect(third.locator("#server")).to_have_text("W tym kanale są już dwie osoby.", timeout=10_000)
     expect(third.locator("#call")).to_be_disabled()
     connect(leo, ziomek)
 
@@ -291,4 +306,170 @@ def test_quick_hangups_do_not_freeze_the_page(pair):
         ziomek.click("#accept")
         for page in pair:
             expect(page.locator("body")).to_have_attribute("data-phase", "lobby", timeout=8000)
+    connect(leo, ziomek)
+
+
+def track_energy(page, mid):
+    return page.evaluate("async (mid) => [...(await pc.getStats()).values()].find(s => s.type === 'inbound-rtp' "
+                         "&& s.mid === mid)?.totalAudioEnergy ?? 0", mid)
+
+
+def test_stream_has_stereo_sound_and_separate_volumes(pair):
+    leo, ziomek = pair
+    connect(leo, ziomek)
+    share(leo, resolution="720")
+    expect(ziomek.locator("#stream-volume")).to_be_visible(timeout=15_000)
+    ziomek.wait_for_timeout(2000)
+    assert track_energy(ziomek, "2") > 0.01
+    assert "stereo=1" in ziomek.evaluate("pc.localDescription.sdp") and "stereo=1" in leo.evaluate("pc.localDescription.sdp")
+    level = "id => { const e = document.getElementById(id); return [e.volume, e.muted]; }"
+    ziomek.fill("#stream-volume", "30")
+    ziomek.fill("#voice-volume", "150")
+    assert ziomek.evaluate(level, "remote-screen-sound") == [0.3, False]
+    assert ziomek.evaluate(level, "remote-voice") == [1, True]  # powyżej 100% gra wzmacniacz
+    ziomek.click("#deafen")
+    assert ziomek.evaluate(level, "remote-screen-sound") == [0.3, True]
+    expect(leo.locator("#member-peer [data-flags] svg")).to_have_count(1)
+    leo.wait_for_timeout(1000)  # końcówka dźwięku, która była już w drodze
+    before = received(leo, "audio", "totalAudioEnergy")
+    leo.wait_for_timeout(1500)
+    assert received(leo, "audio", "totalAudioEnergy") == before  # ogłuszony też nie mówi
+
+
+def test_sharer_changes_fps_while_streaming(pair):
+    leo, ziomek = pair
+    connect(leo, ziomek)
+    share(leo, fps="60", resolution="1080")
+    assert leo.evaluate("askedFor.video.frameRate.max") == 60
+    fps = "async () => [...(await pc.getStats()).values()].find(s => s.type === 'inbound-rtp' && s.mid === '1')?.framesPerSecond ?? 0"
+    ziomek.wait_for_timeout(6000)
+    assert ziomek.evaluate(fps) > 45
+    leo.click("#share")
+    leo.check("[name=fps][value='15']", force=True)
+    leo.click("#share-close")
+    ziomek.wait_for_timeout(4000)
+    assert 5 < ziomek.evaluate(fps) < 20
+
+
+def test_chat_before_and_during_call(pair, broker):
+    leo, ziomek = pair
+    evil = "<img src=x onerror=alert(1)> **grube** https://example.com"
+    leo.fill("#message", evil)
+    leo.press("#message", "Enter")
+    text = ziomek.locator("#messages .text").first
+    expect(text).to_have_text("<img src=x onerror=alert(1)> grube https://example.com")
+    expect(ziomek.locator("#messages .text img")).to_have_count(0)
+    expect(leo.locator(".pending")).to_have_count(0)
+    connect(leo, ziomek)
+    sent = len(broker.log)
+    ziomek.fill("#message", "w rozmowie")
+    ziomek.press("#message", "Enter")
+    expect(leo.locator("#messages .text").last).to_have_text("w rozmowie")
+    ziomek.press("#message", "ArrowUp")
+    ziomek.fill("#message", "poprawione")
+    ziomek.press("#message", "Enter")
+    expect(leo.locator("#messages .text").last).to_contain_text("poprawione")
+    leo.locator("#messages li").last.hover()
+    leo.locator("#messages li").last.get_by_label("Dodaj reakcję").click()
+    leo.click("#emoji button:has-text('👍')")
+    expect(ziomek.locator(".reactions button")).to_have_text("👍 1")
+    ziomek.reload()
+    ziomek.click("text=Wejdź")
+    expect(ziomek.locator("#messages .text")).to_have_count(2)
+    assert sent
+
+
+def test_message_waits_for_absent_friend(pair):
+    leo, ziomek = pair
+    link = ziomek.url
+    ziomek.goto("about:blank")
+    expect(leo.locator("#call")).to_be_disabled(timeout=10_000)
+    leo.fill("#message", "odezwij się")
+    leo.press("#message", "Enter")
+    expect(leo.locator(".pending")).to_have_count(1)
+    ziomek.goto(link)
+    ziomek.click("text=Wejdź")
+    expect(ziomek.locator("#messages .text")).to_have_text("odezwij się", timeout=15_000)
+    expect(leo.locator(".pending")).to_have_count(0)
+
+
+def test_file_arrives_unchanged_and_camera_works(pair):
+    leo, ziomek = pair
+    connect(leo, ziomek)
+    data = bytes(range(256)) * 12_000
+    leo.set_input_files("#file", {"name": "notatki.bin", "mimeType": "text/html", "buffer": data})
+    with ziomek.expect_download(timeout=20_000) as download:
+        ziomek.click(".file .download")
+    assert Path(download.value.path()).read_bytes() == data
+    assert download.value.suggested_filename == "notatki.bin"
+    leo.click("#camera")
+    expect(ziomek.locator("#remote-camera")).to_be_visible()
+    ziomek.wait_for_timeout(2000)
+    assert ziomek.evaluate("document.querySelector('#remote-camera').videoWidth") > 0
+    leo.click("#camera")
+    expect(ziomek.locator("#remote-camera")).to_be_hidden()
+
+
+def test_controls_stay_reachable_when_both_share(pair):
+    connect(*pair)
+    for page in pair:
+        share(page)
+    for page in pair:
+        expect(page.locator("#tile-screen")).to_be_visible()
+    for width, height in ((1366, 768), (1000, 700), (390, 844)):
+        pair[0].set_viewport_size({"width": width, "height": height})
+        if width < 760 and pair[0].locator("#close-chat").is_visible():
+            pair[0].click("#close-chat")
+        for button in ("mute", "deafen", "camera", "share", "open-sounds", "hangup", "open-settings"):
+            pair[0].click(f"#{button}", trial=True, timeout=3000)
+
+
+def test_incoming_call_closes_settings(pair):
+    leo, ziomek = pair
+    ziomek.click("#open-settings")
+    connect(leo, ziomek)
+
+
+def test_message_survives_mailbox_outage(pair, broker):
+    leo, ziomek = pair
+
+    async def drop():
+        for ws in list(broker.members):
+            await ws.close()
+
+    broker.call(drop())
+    expect(leo.locator("#server")).to_have_text("Łączę z siecią…")
+    leo.fill("#message", "w przerwie")
+    leo.press("#message", "Enter")
+    expect(ziomek.locator("#messages .text")).to_have_text("w przerwie", timeout=15_000)
+    expect(leo.locator(".pending")).to_have_count(0)
+
+
+def test_unreadable_file_does_not_spoil_the_next_one(pair, tmp_path):
+    leo, ziomek = pair
+    connect(leo, ziomek)
+    files = {"zepsuty.txt": b"A" * 300_000, "dobry.txt": b"B" * 300_000}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    # Plik zmieniony na dysku po wybraniu nie daje się już odczytać.
+    leo.evaluate("() => { const real = File.prototype.slice; File.prototype.slice = function (...a) "
+                 "{ if (this.name === 'zepsuty.txt') throw new Error('zmieniony'); return real.apply(this, a); }; }")
+    leo.set_input_files("#file", [str(tmp_path / name) for name in files])
+    with ziomek.expect_download(timeout=20_000) as download:
+        ziomek.click(".file .download")
+    assert download.value.suggested_filename == "dobry.txt"
+    assert Path(download.value.path()).read_bytes() == files["dobry.txt"]
+    for page in pair:
+        expect(page.locator(".file", has_text="zepsuty.txt")).to_contain_text("Przesyłanie przerwane")
+
+
+def test_stranger_cannot_jam_the_channel_with_a_huge_message(pair, broker):
+    leo, ziomek = pair
+    size = 300_000
+
+    async def flood():
+        for ws in list(broker.members):
+            await ws.send_bytes(bytes([0x30, size % 128 | 128, size // 128 % 128 | 128, size // 16384]) + b"\x00\x01t" + b"x" * (size - 3))
+
+    broker.call(flood())
     connect(leo, ziomek)

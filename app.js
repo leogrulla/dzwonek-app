@@ -1,5 +1,8 @@
+import { createChat } from "./chat.js";
 import { commitment, fingerprint, isSecret, openRoom, randomId, safetyCode } from "./crypto.js";
 import { Mailbox } from "./mqtt.js";
+import { COLORS, paintAvatar, save, settings } from "./settings.js";
+import { SOUNDBOARD, context, effect, ring, stopRinging, unlock } from "./sounds.js";
 
 const $ = (id) => document.getElementById(id);
 const RING_SECONDS = 45;
@@ -12,16 +15,18 @@ const PEER_TIMEOUT_SECONDS = 90;
 const MAILBOXES = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
 // Serwer STUN mówi przeglądarce, jaki ma adres w internecie. Nie widzi rozmowy.
 const ICE_SERVERS = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }];
-const SCREEN = {
-  "4k": { width: 3840, height: 2160, bitrate: 40_000_000 },
-  "1080p": { width: 1920, height: 1080, bitrate: 10_000_000 },
-};
+// Największa przepływność streama w Mb/s: [do 30 kl./s, 60 kl./s].
+const STREAM_MEGABITS = { 720: [6, 12], 1080: [12, 25], 1440: [24, 45], 2160: [45, 80] };
+const MAX_FILE = 100_000_000;
+const MAX_RECEIVED = 1_000_000_000; // łącznie od otwarcia strony, żeby nie zapchać pamięci
+const CHUNK = 64 * 1024;
 
-const me = { sid: randomId(), tab: tabId(), name: "" };
+const me = { sid: randomId(), tab: tabId(), muted: false, deaf: false, camera: false, screen: false, streamSound: false };
 let room; // klucz i numer pokoju z linku
 let mailboxes = [];
 let farewell; // gotowe, zaszyfrowane pożegnanie: przy zamykaniu karty nie ma już czasu szyfrować
-let peer = null; // { sid, tab, name, lastSeen } drugiej osoby, gdy jest na stronie
+let peer = null; // { sid, tab, name, color, lastSeen } drugiej osoby, gdy jest na stronie
+let lastPeer = { name: "", color: 1 }; // ostatnio widziana osoba, do podpisów
 let call = null; // trwająca rozmowa albo dzwonienie
 let sequence = 0;
 const seen = new Map(); // numery odebranych wiadomości od każdego nadawcy: usuwa kopie i odtworzone nagrania
@@ -36,17 +41,82 @@ function tabId() {
   }
 }
 
-/* ---------- ekran ---------- */
+/* ---------- wygląd ---------- */
 
-function show(phase) {
-  document.body.dataset.phase = phase;
-  for (const node of document.querySelectorAll(".peer-name")) node.textContent = peer?.name ?? call?.peerName ?? "";
-  $("peer-status").textContent = peer ? `${peer.name} jest na miejscu` : "Czekam na drugą osobę";
-  $("call").disabled = !peer;
-  document.title = phase === "incoming" ? "📞 Dzwoni telefon!" : "Dzwonek";
+let received = 0;
+let unread = 0;
+
+function icon(name, label) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", label);
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
 }
 
-const refresh = () => show(call ? call.phase : "lobby");
+function refresh() {
+  const phase = room ? call?.phase ?? "lobby" : "start";
+  const inCall = phase === "active";
+  const theirs = call?.remote ?? {};
+  document.body.dataset.phase = phase;
+  const people = { me: { name: settings.name, color: settings.color }, peer: lastPeer };
+  for (const [who, { name, color }] of Object.entries(people)) {
+    for (const node of document.querySelectorAll(`[data-name="${who}"]`)) node.textContent = name || "Znajomy";
+    for (const node of document.querySelectorAll(`[data-avatar="${who}"]`)) paintAvatar(node, name, color);
+    const state = who === "me" ? me : theirs;
+    const flags = [];
+    if (state.deaf) flags.push(["ear-off", "Ogłuszenie"]);
+    else if (state.muted) flags.push(["mic-off", "Wyciszony mikrofon"]);
+    for (const node of document.querySelectorAll(`[data-flags="${who}"]`)) node.replaceChildren(...flags.map(([name, label]) => icon(name, label)));
+  }
+  $("member-peer").classList.toggle("away", !peer && !inCall);
+  $("peer-note").textContent = inCall ? (theirs.screen ? "Udostępnia ekran" : "W rozmowie") : peer ? "Jest w kanale" : "Nieobecny";
+  $("peer-status").textContent = peer ? `${peer.name} jest na miejscu` : "Czekam na drugą osobę";
+  $("lobby-hint").textContent = peer ? "Zadzwoń albo napisz na czacie." : "Wyślij znajomemu link. Gdy go otworzy, zobaczysz go tutaj.";
+  $("call").disabled = !peer;
+  if (!inCall) $("call-state").textContent = { outgoing: "Dzwonię…", incoming: "Ktoś dzwoni" }[phase] ?? "Poza rozmową";
+
+  press("mute", me.muted || me.deaf);
+  press("deafen", me.deaf);
+  press("camera", me.camera);
+  press("share", me.screen);
+  $("tile-screen").hidden = !theirs.screen;
+  $("tile-share").hidden = !me.screen;
+  $("remote-camera").hidden = !theirs.camera;
+  $("local-camera").hidden = !me.camera;
+  $("stage").classList.toggle("watching", theirs.screen === true);
+  $("stream-silent").hidden = theirs.streamSound === true;
+  $("stream-volume").closest("label").hidden = !theirs.streamSound;
+  if (!theirs.screen) {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  }
+  showTitle();
+}
+
+function showTitle() {
+  document.title = call?.phase === "incoming" ? "📞 Dzwoni telefon!" : unread ? `(${unread}) Dzwonek` : "Dzwonek";
+  $("unread").hidden = !unread;
+  $("unread").textContent = unread;
+}
+
+const press = (id, pressed) => $(id).setAttribute("aria-pressed", String(pressed));
+
+function openChat(open) {
+  save({ chatOpen: open });
+  $("app").classList.toggle("with-chat", open);
+  press("toggle-chat", open);
+  if (open) markRead();
+}
+
+function markRead() {
+  if (!settings.chatOpen || document.hidden || !unread) return;
+  unread = 0;
+  showTitle();
+}
 
 let toastTimer;
 function toast(text) {
@@ -54,40 +124,6 @@ function toast(text) {
   $("toast").hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => ($("toast").hidden = true), 7000);
-}
-
-/* ---------- dzwonek ---------- */
-
-let sound;
-let ringTimer;
-
-function beep(frequency, start, length) {
-  const tone = sound.createOscillator();
-  const volume = sound.createGain();
-  tone.frequency.value = frequency;
-  volume.gain.setValueAtTime(0, start);
-  volume.gain.linearRampToValueAtTime(0.15, start + 0.02);
-  volume.gain.setValueAtTime(0.15, start + length - 0.03);
-  volume.gain.linearRampToValueAtTime(0, start + length);
-  tone.connect(volume).connect(sound.destination);
-  tone.start(start);
-  tone.stop(start + length);
-}
-
-function ring(kind) {
-  stopRinging();
-  const play = () => {
-    const now = sound.currentTime;
-    if (kind === "outgoing") return beep(425, now, 1);
-    for (let i = 0; i < 6; i++) beep(i % 2 ? 660 : 880, now + i * 0.16, 0.15);
-    navigator.vibrate?.(600);
-  };
-  play();
-  ringTimer = setInterval(play, 3000);
-}
-
-function stopRinging() {
-  clearInterval(ringTimer);
 }
 
 /* ---------- skrzynki wiadomości (tylko zaszyfrowane dane) ---------- */
@@ -103,7 +139,7 @@ function send(type, body = {}, to = peer?.sid ?? null) {
   sending = sending.then(async () => publish(await data));
 }
 
-const hello = (to) => send("hello", { name: me.name, tab: me.tab }, to);
+const hello = (to) => send("hello", { name: settings.name, color: settings.color, tab: me.tab, call: call?.id }, to);
 
 async function connect() {
   farewell = await pack("gone", {}, null);
@@ -111,6 +147,7 @@ async function connect() {
   setInterval(() => {
     if (peer && Date.now() - peer.lastSeen > PEER_TIMEOUT_SECONDS * 1000) peerGone();
     hello(peer?.sid ?? null);
+    if (peer) chat.resend();
   }, HELLO_SECONDS * 1000);
   addEventListener("pagehide", () => {
     publish(farewell);
@@ -120,7 +157,7 @@ async function connect() {
 }
 
 function showConnection() {
-  $("server").textContent = mailboxes.some((mailbox) => mailbox.ready) ? "" : "Brak połączenia. Próbuję ponownie…";
+  $("server").textContent = mailboxes.some((mailbox) => mailbox.ready) ? "" : "Łączę z siecią…";
 }
 
 function receive(data) {
@@ -151,14 +188,19 @@ function onHello(message) {
   if (peer && peer.sid !== message.from && peer.tab !== message.tab) return send("full", {}, message.from);
   if (message.to === null) return hello(message.from);
   // Odpowiedź skierowana do nas dowodzi, że druga strona jest tu teraz, a nie że ktoś odtwarza stare nagranie.
-  if (call && call.peerSid !== message.from) finish("Druga osoba się rozłączyła.");
-  const isNew = peer?.sid !== message.from;
-  peer = { sid: message.from, tab: message.tab, name: String(message.name).slice(0, 30), lastSeen: Date.now() };
+  if (call && (call.peerSid !== message.from || (call.phase === "active" && message.call !== call.id))) finish("Druga osoba się rozłączyła.");
+  const known = peer;
+  const name = String(message.name).slice(0, 30);
+  const color = COLORS[message.color] ? message.color : 0;
+  peer = { sid: message.from, tab: message.tab, name, color, lastSeen: Date.now() };
   $("server").textContent = "";
-  if (isNew) {
+  if (known?.sid !== peer.sid) {
     hello(message.from); // żeby druga strona też zobaczyła nas od razu, a nie przy następnym powitaniu
-    refresh();
-  }
+    chat.resend();
+  } else if (known.name === name && known.color === color) return;
+  lastPeer = { name, color };
+  refresh();
+  chat.render();
 }
 
 async function onPeer(message) {
@@ -168,24 +210,46 @@ async function onPeer(message) {
     return peerGone();
   }
   if (message.to === null) return;
-  if (message.type === "full" && !peer) return ($("server").textContent = "W tej rozmowie są już dwie osoby.");
-  if (message.type === "ring") return message.from === peer?.sid && onRing(message);
+  if (message.type === "full" && !peer) return ($("server").textContent = "W tym kanale są już dwie osoby.");
+  if (message.from !== peer?.sid) return;
+  if (message.type === "chat") return chat.receive(message.data);
+  if (message.type === "ring") return onRing(message);
   if (!call || message.call !== call.id || message.from !== call.peerSid) return;
   // Po zamknięciu połączenia Chrome nigdy nie kończy rozpoczętych operacji WebRTC, więc nie wolno na nie czekać.
   if (Object.hasOwn(handlers, message.type)) await Promise.race([handlers[message.type](message, call), call.ended]);
 }
 
+/* ---------- czat ---------- */
+
+const chat = createChat({
+  peerInfo: () => lastPeer,
+  // W rozmowie czat idzie bezpośrednio, a poza nią przez zaszyfrowane skrzynki.
+  deliver(data) {
+    if (call?.code && call.control?.readyState === "open") call.control.send(JSON.stringify({ type: "chat", data }));
+    else if (peer) send("chat", { data });
+  },
+  onFiles: sendFiles,
+  onIncoming() {
+    if (settings.chatOpen && !document.hidden) return;
+    unread++;
+    effect("message");
+    showTitle();
+  },
+});
+
 /* ---------- dzwonienie i odbieranie ---------- */
 
 function newCall(id, role, phase) {
-  call = { id, role, phase, peerSid: peer.sid, peerName: peer.name, nonce: randomId(), candidates: [], timers: {} };
+  call = { id, role, phase, peerSid: peer.sid, nonce: randomId(), candidates: [], timers: {}, remote: {}, inbox: [], fileQueue: Promise.resolve() };
   call.ended = new Promise((resolve) => (call.end = resolve));
   return call;
 }
 
+const deviceId = (id) => (id ? { deviceId: { ideal: id } } : {});
+
 async function openMicrophone() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: settings.echo, noiseSuppression: settings.noise, autoGainControl: settings.gain, ...deviceId(settings.micId) } });
     return stream.getAudioTracks()[0];
   } catch (error) {
     const reasons = {
@@ -203,9 +267,16 @@ async function attachMicrophone(current) {
     mic.stop();
     return false;
   }
-  current.mic = mic;
-  mic.onended = () => toast("Mikrofon został odłączony. Druga osoba Cię nie słyszy.");
+  useMicrophone(current, mic);
   return true;
+}
+
+function useMicrophone(current, mic) {
+  current.mic?.stop();
+  current.mic = mic;
+  current.meter = createMeter(mic);
+  mic.onended = () => toast("Mikrofon został odłączony. Druga osoba Cię nie słyszy.");
+  updateMicrophone();
 }
 
 async function startCall() {
@@ -217,6 +288,7 @@ async function startCall() {
   } catch (error) {
     return finish(error.message);
   }
+  current.rang = true;
   send("ring", { call: current.id });
   ring("outgoing");
   current.timers.ring = setTimeout(() => hangUp("Nikt nie odebrał."), RING_SECONDS * 1000);
@@ -225,16 +297,17 @@ async function startCall() {
 function onRing(message) {
   if (call?.phase === "outgoing") {
     // Obie osoby zadzwoniły naraz: jedna z nich po prostu odbiera.
-    if (me.sid < peer.sid) return;
+    if (call.rang && me.sid < peer.sid) return;
     const mic = call.mic;
     clearCall({ keepMicrophone: true });
     const current = newCall(message.call, "callee", "incoming");
-    current.mic = mic;
-    return accept();
+    if (mic) useMicrophone(current, mic);
+    return void accept();
   }
   if (call) return send("bye", { call: message.call });
   newCall(message.call, "callee", "incoming");
   call.timers.ring = setTimeout(() => finish("Nieodebrane połączenie."), (RING_SECONDS + 5) * 1000);
+  $("settings").close(); // otwarte okno blokowałoby przycisk „Odbierz”
   ring("incoming");
   refresh();
 }
@@ -243,12 +316,16 @@ async function accept() {
   const current = call;
   if (current?.phase !== "incoming") return;
   clearTimeout(current.timers.ring);
-  activate(current);
+  stopRinging();
+  current.phase = "active";
+  $("call-state").textContent = "Czekam na mikrofon…";
+  refresh();
   try {
     if (!current.mic && !(await attachMicrophone(current))) return;
   } catch (error) {
     return hangUp(error.message);
   }
+  activate(current);
   send("accept", { call: current.id });
 }
 
@@ -256,7 +333,6 @@ function activate(current) {
   stopRinging();
   current.phase = "active";
   $("call-state").textContent = "Łączę…";
-  // Zapas na okno z prośbą o mikrofon po drugiej stronie.
   current.timers.connect = setTimeout(() => hangUp(current.pc?.connectionState === "connected" ? "Rozmowa przerwana: nie udało się potwierdzić, że jest bezpieczna." : "Nie udało się połączyć. Sieć jednej z osób blokuje bezpośrednie rozmowy. Spróbujcie na innym Wi-Fi albo na internecie z telefonu."), CONNECT_SECONDS * 1000);
   refresh();
 }
@@ -268,6 +344,7 @@ function hangUp(text) {
 }
 
 function finish(text) {
+  if (call?.since) effect("leave");
   clearCall();
   refresh();
   if (text) toast(text);
@@ -281,16 +358,21 @@ function clearCall({ keepMicrophone = false } = {}) {
   old.end();
   Object.values(old.timers).forEach((timer) => { clearTimeout(timer); clearInterval(timer); });
   if (!keepMicrophone) old.mic?.stop();
+  old.meter?.close();
+  old.camera?.stop();
   old.screen?.getTracks().forEach((track) => track.stop());
   old.pc?.close();
   old.wakeLock?.release().catch(() => {});
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  for (const id of ["remote-voice", "remote-screen", "remote-screen-sound"]) $(id).srcObject = null;
-  $("remote-screen").hidden = $("fullscreen").hidden = $("code-line").hidden = true;
-  $("voice-only").hidden = false;
-  $("timer").textContent = $("screen-info").textContent = $("code").textContent = "";
-  setPressed("mute", false, "Wycisz");
-  setPressed("share", false, "Udostępnij ekran");
+  if (old.incoming) chat.updateFile(old.incoming.id, { failed: true });
+  Object.assign(me, { camera: false, screen: false, streamSound: false });
+  for (const output of Object.values(outputs)) output.attach(null);
+  for (const id of ["remote-screen", "remote-camera", "local-camera"]) $(id).srcObject = null;
+  $("share-dialog").close();
+  $("soundboard").hidePopover();
+  $("code-line").hidden = true;
+  $("status").classList.remove("connected");
+  for (const id of ["code", "timer", "ping", "screen-info", "share-info"]) $(id).textContent = "";
+  for (const node of document.querySelectorAll(".speaking")) node.classList.remove("speaking");
 }
 
 /* ---------- WebRTC ---------- */
@@ -302,29 +384,51 @@ function createPeerConnection(current) {
     if (candidate) send("ice", { call: current.id, candidate: candidate.toJSON() }, current.peerSid);
   };
   pc.ontrack = ({ track, transceiver }) => {
-    const target = ["remote-voice", "remote-screen", "remote-screen-sound"][Number(transceiver.mid)];
-    if (target) $(target).srcObject = new MediaStream([track]);
+    if (current !== call) return;
+    const attach = [
+      () => outputs.voice.attach(track),
+      () => ($("remote-screen").srcObject = new MediaStream([track])),
+      () => outputs.stream.attach(track),
+      () => ($("remote-camera").srcObject = new MediaStream([track])),
+    ][Number(transceiver.mid)];
+    attach?.();
   };
+  // Kanały danych biegną tym samym zaszyfrowanym połączeniem co głos.
+  current.control = pc.createDataChannel("control", { negotiated: true, id: 0 });
+  current.control.onopen = () => tellState();
+  current.control.onmessage = ({ data }) => (current.code ? onControl(data, current) : current.inbox.length < 100 && current.inbox.push(data));
   // Zamyka się od razu, gdy druga strona się rozłączy, także przy niedziałających skrzynkach.
-  pc.createDataChannel("control", { negotiated: true, id: 0 }).onclose = () => current === call && finish("Rozmowa zakończona.");
+  current.control.onclose = () => current === call && finish("Rozmowa zakończona.");
+  current.files = pc.createDataChannel("files", { negotiated: true, id: 1 });
+  current.files.binaryType = "arraybuffer";
+  current.files.bufferedAmountLowThreshold = 1_000_000;
+  current.files.onmessage = ({ data }) => current === call && current.code && onFileData(data, current);
   pc.onconnectionstatechange = () => current === call && onConnection(current);
   return pc;
 }
 
-// Trzy stałe tory: głos, obraz ekranu, dźwięk ekranu. Włączenie ekranu nie wymaga ponownego uzgadniania.
+// Stałe tory: głos, obraz ekranu, dźwięk ekranu, kamera. Włączanie ich nie wymaga ponownego uzgadniania.
+const TRACKS = ["audio", "video", "audio", "video"];
+
 function adoptTracks(current) {
-  const [voice, screen, screenSound] = current.pc.getTransceivers();
-  Object.assign(current, { voice, screenVideo: screen, screenSound });
+  [current.voice, current.screenVideo, current.screenSound, current.cameraVideo] = current.pc.getTransceivers();
   const codecs = RTCRtpReceiver.getCapabilities?.("video")?.codecs;
-  if (codecs && screen.setCodecPreferences) {
-    const order = ["video/VP9", "video/AV1", "video/H264", "video/VP8"];
-    const rank = (codec) => (order.indexOf(codec.mimeType) + order.length + 1) % (order.length + 1);
-    screen.setCodecPreferences([...codecs].sort((a, b) => rank(a) - rank(b)));
-  }
+  if (!codecs || !current.screenVideo.setCodecPreferences) return;
+  // H.264 pierwszy, bo karty graficzne kodują go sprzętowo. Pozostałe liczy procesor i 4K nie nadąża.
+  const order = ["video/H264", "video/VP9", "video/VP8", "video/AV1"];
+  const rank = (codec) => (order.indexOf(codec.mimeType) + order.length + 1) % (order.length + 1);
+  for (const transceiver of [current.screenVideo, current.cameraVideo]) transceiver.setCodecPreferences([...codecs].sort((a, b) => rank(a) - rank(b)));
+}
+
+// Domyślnie przeglądarki ściskają dźwięk do mono jak telefon. Dźwięk ekranu ma być stereo i w dobrej jakości.
+function withStereoStream(description) {
+  const parts = description.sdp.split(/(?=^m=)/m);
+  parts[3] = parts[3]?.replace(/^(a=fmtp:\d+ .*useinbandfec=1.*?)\r$/m, "$1;stereo=1;sprop-stereo=1;maxaveragebitrate=256000\r");
+  return { type: description.type, sdp: parts.join("") };
 }
 
 async function sendOffer(current, options) {
-  await current.pc.setLocalDescription(await current.pc.createOffer(options));
+  await current.pc.setLocalDescription(withStereoStream(await current.pc.createOffer(options)));
   const sdp = current.pc.localDescription.sdp;
   current.callerPrint = fingerprint(sdp);
   if (current === call) send("offer", { call: current.id, sdp, commit: await commitment(current.nonce, current.callerPrint) }, current.peerSid);
@@ -344,15 +448,13 @@ const handlers = {
     clearTimeout(current.timers.ring);
     activate(current);
     const pc = createPeerConnection(current);
-    pc.addTransceiver("audio", { direction: "sendrecv" });
-    pc.addTransceiver("video", { direction: "sendrecv" });
-    pc.addTransceiver("audio", { direction: "sendrecv" });
+    for (const kind of TRACKS) pc.addTransceiver(kind, { direction: "sendrecv" });
     adoptTracks(current);
     await sendOffer(current);
   },
 
   async offer(message, current) {
-    if (current.role !== "callee" || current.phase !== "active") return;
+    if (current.role !== "callee" || current.phase !== "active" || !current.mic) return;
     const first = !current.pc;
     if (first) {
       createPeerConnection(current);
@@ -363,7 +465,7 @@ const handlers = {
       adoptTracks(current);
       for (const transceiver of current.pc.getTransceivers()) transceiver.direction = "sendrecv";
     }
-    await current.pc.setLocalDescription(await current.pc.createAnswer());
+    await current.pc.setLocalDescription(withStereoStream(await current.pc.createAnswer()));
     if (current !== call) return;
     const sdp = current.pc.localDescription.sdp;
     current.calleePrint = fingerprint(sdp);
@@ -389,26 +491,23 @@ const handlers = {
     else if (current.candidates.length < 100) current.candidates.push(message.candidate);
   },
 
-  screen(message) {
-    const on = message.on === true;
-    $("remote-screen").hidden = $("fullscreen").hidden = !on;
-    $("voice-only").hidden = on;
-    if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  },
-
   bye(_message, current) {
     finish(current.phase === "outgoing" ? "Połączenie odrzucone." : "Rozmowa zakończona.");
   },
 };
 
 async function showCode(current, parts) {
-  current.code = await safetyCode(parts);
+  const code = await safetyCode(parts);
   if (current !== call) return;
-  $("code").textContent = current.code;
+  current.code = code;
+  $("code").textContent = code;
   $("code-line").hidden = false;
   // Mikrofon podłączamy dopiero teraz: nikt nie może słuchać, zanim obie osoby zobaczą kod.
   await current.voice.sender.replaceTrack(current.mic);
-  if (current === call) onConnection(current);
+  if (current !== call) return;
+  for (const data of current.inbox.splice(0)) onControl(data, current);
+  tellState();
+  onConnection(current);
 }
 
 function onConnection(current) {
@@ -420,13 +519,17 @@ function onConnection(current) {
     clearTimeout(timers.lost);
     timers.lost = null;
     $("call-state").textContent = "Rozmowa trwa";
+    $("status").classList.add("connected");
     if (!current.since) {
       current.since = Date.now();
+      effect("join");
       timers.clock = setInterval(() => tick(current), 1000);
+      timers.levels = setInterval(() => showSpeaking(current), 120);
       navigator.wakeLock?.request("screen").then((lock) => (current === call ? (current.wakeLock = lock) : lock.release())).catch(() => {});
     }
   } else if (["disconnected", "failed"].includes(pc.connectionState) && current.since) {
     $("call-state").textContent = "Słabe połączenie, wznawiam…";
+    $("status").classList.remove("connected");
     timers.lost ??= setTimeout(() => hangUp("Połączenie zostało zerwane."), CONNECT_SECONDS * 1000);
     if (current.role === "caller") {
       clearTimeout(timers.restart);
@@ -435,53 +538,272 @@ function onConnection(current) {
   }
 }
 
-async function tick(current) {
-  const seconds = Math.floor((Date.now() - current.since) / 1000);
-  $("timer").textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  const watching = !$("remote-screen").hidden;
-  if (!watching && !current.screen) return ($("screen-info").textContent = "");
-  const stats = await current.pc.getStats();
-  if (current !== call) return;
-  const wanted = watching ? "inbound-rtp" : "outbound-rtp";
-  const video = [...stats.values()].find((entry) => entry.type === wanted && entry.kind === "video" && entry.frameWidth);
-  if (!video) return ($("screen-info").textContent = "Uruchamiam obraz…");
-  const bytes = watching ? video.bytesReceived : video.bytesSent;
-  const last = current.traffic;
-  current.traffic = { id: video.id, bytes, time: video.timestamp };
-  const megabits = last?.id === video.id ? ((bytes - last.bytes) * 8) / (video.timestamp - last.time) / 1000 : 0;
-  const size = `${video.frameWidth}×${video.frameHeight}, ${Math.round(video.framesPerSecond ?? 0)} kl./s, ${megabits.toFixed(1)} Mb/s`;
-  $("screen-info").textContent = watching ? `Ekran znajomego: ${size}` : `Wysyłasz ekran: ${size}`;
+/* ---------- wiadomości w trakcie rozmowy ---------- */
+
+function tell(message) {
+  if (call?.code && call.control?.readyState === "open") call.control.send(JSON.stringify(message));
 }
 
-/* ---------- przyciski w rozmowie ---------- */
+const tellState = () => tell({ type: "state", muted: me.muted, deaf: me.deaf, camera: me.camera, screen: me.screen, streamSound: me.streamSound });
 
-function setPressed(id, pressed, label) {
-  $(id).setAttribute("aria-pressed", String(pressed));
-  $(id).textContent = label;
+function onControl(data, current) {
+  if (current !== call) return;
+  const message = JSON.parse(data);
+  if (message.type === "chat") chat.receive(message.data);
+  else if (message.type === "file") {
+    if (current.fileArrived?.id === message.id) current.fileArrived.resolve(message.ok === true);
+  } else if (message.type === "state") {
+    const started = message.screen === true && !current.remote.screen;
+    current.remote = Object.fromEntries(["muted", "deaf", "camera", "screen", "streamSound"].map((key) => [key, message[key] === true]));
+    if (started) effect("stream");
+    refresh();
+  } else if (message.type === "sound" && Object.hasOwn(SOUNDBOARD, message.name) && !me.deaf && Date.now() - (current.lastSound ?? 0) > 250) {
+    current.lastSound = Date.now();
+    SOUNDBOARD[message.name].play();
+  }
+}
+
+/* ---------- pliki ---------- */
+
+function sendFiles(files) {
+  const current = call;
+  // Stan od drugiej osoby dowodzi, że ma już kod i przyjmie plik.
+  if (!current?.code || current.remote.muted === undefined || current.files.readyState !== "open") return toast("Pliki można wysyłać w trakcie rozmowy, bo idą bezpośrednio do znajomego.");
+  for (const file of files) {
+    if (!file.size || file.size > MAX_FILE) { toast(`„${file.name}” jest pusty albo większy niż 100 MB.`); continue; }
+    const id = randomId();
+    chat.addFile({ id, mine: true, name: file.name, size: file.size, type: file.type, done: 0 });
+    current.fileQueue = current.fileQueue.then(() => sendFile(current, file, id)).catch(() => {
+      chat.updateFile(id, { failed: true });
+      if (current.files.readyState === "open") current.files.send(JSON.stringify({ id, failed: true }));
+    });
+  }
+}
+
+async function sendFile(current, file, id) {
+  const channel = current.files;
+  const arrived = new Promise((resolve) => (current.fileArrived = { id, resolve }));
+  channel.send(JSON.stringify({ id, name: file.name.slice(0, 200), size: file.size, type: file.type }));
+  for (let done = 0; done < file.size; done += CHUNK) {
+    if (channel.bufferedAmount > 4_000_000) {
+      await Promise.race([new Promise((resolve) => channel.addEventListener("bufferedamountlow", resolve, { once: true })), current.ended]);
+    }
+    const part = await file.slice(done, done + CHUNK).arrayBuffer();
+    if (current !== call) throw new Error("Koniec rozmowy");
+    channel.send(part);
+    chat.updateFile(id, { done: Math.min(done + CHUNK, file.size) });
+  }
+  // Wysłany jest dopiero wtedy, gdy druga osoba potwierdzi, że ma całość.
+  if (!(await Promise.race([arrived, current.ended]))) throw new Error("Plik nie doszedł");
+  chat.updateFile(id, { url: URL.createObjectURL(file) });
+}
+
+function onFileData(data, current) {
+  if (typeof data === "string") {
+    const { id, name, size, type, failed } = JSON.parse(data);
+    if (typeof id !== "string" || id.length > 40) return;
+    if (current.incoming) chat.updateFile(current.incoming.id, { failed: true });
+    current.incoming = null;
+    if (failed) return;
+    if (!(size > 0 && size <= MAX_FILE && received + size <= MAX_RECEIVED)) return tell({ type: "file", id, ok: false });
+    received += size;
+    current.incoming = { id, size, type: String(type).slice(0, 100), parts: [], done: 0 };
+    chat.addFile({ id, mine: false, name: String(name).slice(0, 200), size, type: current.incoming.type, done: 0 });
+    return;
+  }
+  const file = current.incoming;
+  if (!file || !data.byteLength) return;
+  file.parts.push(data);
+  file.done += data.byteLength;
+  if (file.done < file.size) return chat.updateFile(file.id, { done: file.done });
+  current.incoming = null;
+  tell({ type: "file", id: file.id, ok: file.done === file.size });
+  if (file.done > file.size) return chat.updateFile(file.id, { failed: true });
+  // Typ podany przez drugą stronę nadajemy tylko obrazkom. Reszta to zwykłe pobieranie.
+  const type = /^image\/(png|jpeg|gif|webp)$/.test(file.type) ? file.type : "application/octet-stream";
+  chat.updateFile(file.id, { url: URL.createObjectURL(new Blob(file.parts, { type })) });
+}
+
+/* ---------- głośność ---------- */
+
+// Do 100% gra zwykły element audio, bo wtedy najlepiej działa usuwanie echa. Powyżej 100% wzmacnia Web Audio.
+class Output {
+  constructor(element, setting, slider) {
+    Object.assign(this, { element, setting, slider });
+    slider.addEventListener("input", () => {
+      save({ [setting]: Number(slider.value) });
+      this.apply();
+    });
+    slider.value = settings[setting];
+    this.apply();
+  }
+
+  attach(track) {
+    this.source?.disconnect();
+    this.source = this.boost = null;
+    this.element.srcObject = track && new MediaStream([track]);
+    this.apply();
+  }
+
+  apply() {
+    const percent = settings[this.setting];
+    this.slider.closest("label").querySelector("output").textContent = `${percent}%`;
+    const boosted = percent > 100 && this.element.srcObject;
+    if (boosted && !this.source) {
+      this.source = context.createMediaStreamSource(this.element.srcObject);
+      this.boost = context.createGain();
+      this.source.connect(this.boost).connect(context.destination);
+    }
+    this.element.volume = Math.min(percent, 100) / 100;
+    this.element.muted = me.deaf || Boolean(boosted);
+    if (this.boost) this.boost.gain.value = boosted && !me.deaf ? percent / 100 : 0;
+  }
+}
+
+const outputs = {
+  voice: new Output($("remote-voice"), "voiceVolume", $("voice-volume")),
+  stream: new Output($("remote-screen-sound"), "streamVolume", $("stream-volume")),
+};
+
+function useSpeaker() {
+  for (const target of [$("remote-voice"), $("remote-screen-sound"), context]) target.setSinkId?.(settings.speakerId).catch(() => {});
+}
+
+/* ---------- mikrofon i mówienie ---------- */
+
+let talking = false;
+
+function updateMicrophone() {
+  if (call?.mic) call.mic.enabled = !me.muted && !me.deaf && (!settings.pushToTalk || talking);
+}
+
+function createMeter(track) {
+  const source = context.createMediaStreamSource(new MediaStream([track]));
+  const analyser = context.createAnalyser();
+  const samples = new Float32Array(analyser.fftSize = 1024);
+  source.connect(analyser);
+  return {
+    read() {
+      analyser.getFloatTimeDomainData(samples);
+      return Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
+    },
+    close: () => source.disconnect(),
+  };
 }
 
 function toggleMute() {
-  if (!call?.mic) return;
-  call.mic.enabled = !call.mic.enabled;
-  setPressed("mute", !call.mic.enabled, call.mic.enabled ? "Wycisz" : "Włącz mikrofon");
+  if (me.deaf) return toggleDeaf();
+  me.muted = !me.muted;
+  effect(me.muted ? "off" : "on");
+  stateChanged();
 }
 
-async function toggleScreen() {
+function toggleDeaf() {
+  me.deaf = !me.deaf;
+  effect(me.deaf ? "off" : "on");
+  stateChanged();
+}
+
+function stateChanged() {
+  updateMicrophone();
+  for (const output of Object.values(outputs)) output.apply();
+  tellState();
+  refresh();
+}
+
+function showSpeaking(current) {
+  const theirs = current.voice.receiver.getSynchronizationSources?.()[0]?.audioLevel ?? 0;
+  const mine = current.mic.enabled ? current.meter.read() : 0;
+  for (const [who, level] of [["peer", theirs], ["me", mine]]) {
+    // Krótkie przerwy między słowami nie gaszą ramki.
+    if (level > 0.012) current[`${who}Spoke`] = Date.now();
+    const speaking = Date.now() - (current[`${who}Spoke`] ?? 0) < 300;
+    $(`tile-${who}`).classList.toggle("speaking", speaking);
+    $(`member-${who}`).classList.toggle("speaking", speaking);
+  }
+}
+
+/* ---------- statystyki ---------- */
+
+async function tick(current) {
+  const seconds = Math.floor((Date.now() - current.since) / 1000);
+  $("timer").textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  const stats = [...(await current.pc.getStats()).values()];
+  if (current !== call) return;
+  const path = stats.find((entry) => entry.type === "candidate-pair" && entry.nominated && entry.currentRoundTripTime !== undefined);
+  $("ping").textContent = path ? `${Math.round(path.currentRoundTripTime * 1000)} ms` : "";
+  $("screen-info").textContent = current.remote.screen ? describe(current, stats, "inbound-rtp") : "";
+  $("share-info").textContent = me.screen ? describe(current, stats, "outbound-rtp") : "";
+  if (me.screen) guardMotion(current, stats);
+}
+
+// Płynność jest ważniejsza niż liczba pikseli: gdy komputer albo łącze gubi klatki przez trzy sekundy, obraz się zmniejsza.
+// Porównujemy z tym, co daje ekran, bo nieruchomy ekran sam przysyła mało klatek.
+function guardMotion(current, stats) {
+  const video = stats.find((entry) => entry.type === "outbound-rtp" && entry.mid === current.screenVideo.mid);
+  const source = stats.find((entry) => entry.id === video?.mediaSourceId);
+  if (settings.priority !== "motion" || !source?.framesPerSecond) return;
+  const slow = (video.framesPerSecond ?? 0) < Math.min(settings.fps, source.framesPerSecond) * 0.8;
+  current.slow = slow ? current.slow + 1 : Math.min(current.slow, 0);
+  // Mniejszą z liczb bierzemy, bo przeglądarka mogła już sama zmniejszyć obraz.
+  const smaller = [1440, 1080, 720].find((height) => height < Math.min(current.height, video.frameHeight ?? Infinity));
+  if (current.slow < 3 || !smaller) return;
+  limitStream(current, smaller);
+  toast(`Zmniejszam obraz do ${smaller}p, żeby stream był płynny.`);
+}
+
+// Po każdej zmianie rozmiaru koder rusza od nowa, więc przez pięć sekund nie oceniamy płynności.
+async function limitStream(current, height) {
+  current.height = height;
+  current.slow = -5;
+  await current.screen.getVideoTracks()[0].applyConstraints(streamSize(height)).catch(console.warn);
+  if (current === call && current.screen) await tuneStream(current);
+}
+
+function describe(current, stats, type) {
+  const { mid } = current.screenVideo;
+  const video = stats.find((entry) => entry.type === type && entry.mid === mid && entry.frameWidth);
+  if (!video) return "Uruchamiam obraz…";
+  const bytes = video.bytesReceived ?? video.bytesSent;
+  const last = (current.traffic ??= {})[type];
+  current.traffic[type] = { id: video.id, bytes, time: video.timestamp };
+  const megabits = last?.id === video.id ? ((bytes - last.bytes) * 8) / (video.timestamp - last.time) / 1000 : 0;
+  return `${video.frameWidth}×${video.frameHeight}, ${Math.round(video.framesPerSecond ?? 0)} kl./s, ${megabits.toFixed(1)} Mb/s`;
+}
+
+/* ---------- ekran ---------- */
+
+// Tylko nowsze przeglądarki potrafią wyciąć z dźwięku komputera głos rozmówcy. Bez tego słyszałby sam siebie.
+const canShareSystemSound = navigator.mediaDevices?.getSupportedConstraints?.().restrictOwnAudio === true;
+
+const streamSize = (height) => ({
+  width: { ideal: Math.round((height * 16) / 9), max: Math.round((height * 16) / 9) },
+  height: { ideal: height, max: height },
+  frameRate: { ideal: Number(settings.fps), max: Number(settings.fps) },
+});
+
+function openShareDialog() {
+  if (!call?.code) return;
+  for (const name of ["fps", "resolution", "priority"]) document.querySelector(`[name="${name}"][value="${settings[name]}"]`).checked = true;
+  $("share-start").hidden = me.screen;
+  $("share-stop").hidden = !me.screen;
+  $("sound-hint").textContent = canShareSystemSound
+    ? "Dźwięk: w oknie wyboru zaznacz „Udostępnij też dźwięk”."
+    : "Dźwięk: ta przeglądarka przekaże go tylko z karty. W oknie wyboru wybierz kartę i zaznacz udostępnianie dźwięku.";
+  $("share-dialog").showModal();
+}
+
+async function startScreen() {
   const current = call;
-  if (!current?.code) return;
-  if (current.screen) return stopScreen(current);
-  const quality = SCREEN[$("quality").value];
+  $("share-dialog").close();
+  if (!current?.code || current.screen) return;
   let stream;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        width: { ideal: quality.width, max: quality.width },
-        height: { ideal: quality.height, max: quality.height },
-        frameRate: { ideal: 30, max: 30 },
-      },
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-      // Dźwięk całego systemu zawierałby głos znajomego i robił echo. Dźwięk karty jest dozwolony.
-      systemAudio: "exclude",
+      video: streamSize(Number(settings.resolution)),
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2, restrictOwnAudio: true },
+      systemAudio: canShareSystemSound ? "include" : "exclude",
+      windowAudio: canShareSystemSound ? "window" : "exclude",
       selfBrowserSurface: "exclude",
       surfaceSwitching: "include",
     });
@@ -491,28 +813,213 @@ async function toggleScreen() {
   }
   if (current !== call || current.screen) return stream.getTracks().forEach((track) => track.stop());
   current.screen = stream;
+  current.height = Number(settings.resolution);
+  current.slow = -3;
   const [video] = stream.getVideoTracks();
-  video.contentHint = "detail";
-  video.onended = () => current.screen === stream && stopScreen(current);
-  await current.screenVideo.sender.replaceTrack(video);
-  await current.screenSound.sender.replaceTrack(stream.getAudioTracks()[0] ?? null);
-  const settings = current.screenVideo.sender.getParameters();
-  settings.degradationPreference = "maintain-resolution";
-  for (const encoding of settings.encodings) encoding.maxBitrate = quality.bitrate;
-  await current.screenVideo.sender.setParameters(settings).catch(console.warn);
-  if (current !== call || current.screen !== stream) return;
-  send("screen", { call: current.id, on: true }, current.peerSid);
-  setPressed("share", true, "Zakończ udostępnianie");
+  const [sound] = stream.getAudioTracks();
+  video.onended = () => current.screen === stream && stopScreen();
+  if (sound) sound.contentHint = "music";
+  me.screen = true;
+  me.streamSound = Boolean(sound);
+  await tuneStream(current);
+  await Promise.all([current.screenVideo.sender.replaceTrack(video), current.screenSound.sender.replaceTrack(sound ?? null)]);
+  if (current.screen !== stream) return;
+  tellState();
+  refresh();
+  if (!sound) toast("Stream idzie bez dźwięku. Żeby był dźwięk, zacznij jeszcze raz i zaznacz go w oknie wyboru.");
 }
 
-function stopScreen(current) {
+async function tuneStream(current) {
+  const [video] = current.screen.getVideoTracks();
+  const motion = settings.priority === "motion";
+  video.contentHint = motion ? "motion" : "detail";
+  const { sender } = current.screenVideo;
+  const parameters = sender.getParameters();
+  parameters.degradationPreference = motion ? "maintain-framerate" : "maintain-resolution";
+  for (const encoding of parameters.encodings) {
+    encoding.maxBitrate = STREAM_MEGABITS[current.height][settings.fps > 30 ? 1 : 0] * 1_000_000;
+    encoding.maxFramerate = Number(settings.fps);
+    encoding.priority = "high";
+  }
+  await sender.setParameters(parameters).catch(console.warn);
+}
+
+async function changeStream({ target }) {
+  save({ [target.name]: target.value });
+  if (!call?.screen) return;
+  await limitStream(call, Number(settings.resolution));
+}
+
+function stopScreen() {
+  const current = call;
+  $("share-dialog").close();
+  if (!current?.screen) return;
   current.screen.getTracks().forEach((track) => track.stop());
   current.screen = null;
+  Object.assign(me, { screen: false, streamSound: false });
   current.screenVideo.sender.replaceTrack(null).catch(() => {});
   current.screenSound.sender.replaceTrack(null).catch(() => {});
-  send("screen", { call: current.id, on: false }, current.peerSid);
-  setPressed("share", false, "Udostępnij ekran");
+  tellState();
+  refresh();
 }
+
+/* ---------- kamera ---------- */
+
+async function toggleCamera() {
+  const current = call;
+  if (!current?.code || current.cameraBusy) return;
+  current.cameraBusy = true;
+  try {
+    if (current.camera) stopCamera(current);
+    else await startCamera(current);
+  } catch (error) {
+    toast(error.name === "NotAllowedError" ? "Przeglądarka nie ma zgody na kamerę. Kliknij ikonę obok adresu strony i zezwól na kamerę." : "Nie udało się włączyć kamery.");
+  }
+  current.cameraBusy = false;
+}
+
+async function startCamera(current) {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...deviceId(settings.cameraId) } });
+  const [track] = stream.getVideoTracks();
+  if (current !== call) return track.stop();
+  current.camera?.stop();
+  current.camera = track;
+  track.onended = () => current === call && current.camera === track && stopCamera(current);
+  $("local-camera").srcObject = stream;
+  await current.cameraVideo.sender.replaceTrack(track);
+  me.camera = true;
+  tellState();
+  refresh();
+}
+
+function stopCamera(current) {
+  current.camera.stop();
+  current.camera = null;
+  current.cameraVideo.sender.replaceTrack(null).catch(() => {});
+  $("local-camera").srcObject = null;
+  me.camera = false;
+  tellState();
+  refresh();
+}
+
+/* ---------- ustawienia ---------- */
+
+let micTest;
+
+async function openSettings() {
+  $("set-name").value = settings.name;
+  for (const key of ["noise", "echo", "gain", "pushToTalk", "sounds"]) $(`set-${key}`).checked = settings[key];
+  showTalkKey();
+  showColors();
+  $("settings").showModal();
+  await listDevices();
+}
+
+async function listDevices() {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  $("speaker-row").hidden = !("setSinkId" in HTMLMediaElement.prototype);
+  for (const [setting, kind] of [["micId", "audioinput"], ["speakerId", "audiooutput"], ["cameraId", "videoinput"]]) {
+    const found = devices.filter((device) => device.kind === kind && device.deviceId && !["default", "communications"].includes(device.deviceId));
+    const select = $(`set-${setting}`);
+    select.replaceChildren(new Option("Domyślne", ""), ...found.map((device, i) => new Option(device.label || `Urządzenie ${i + 1}`, device.deviceId)));
+    select.value = found.some((device) => device.deviceId === settings[setting]) ? settings[setting] : "";
+  }
+}
+
+const showTalkKey = () => {
+  $("talk-key").textContent = settings.talkKey.replace(/^(Key|Digit)/, "").replace("Backquote", "` (pod Esc)").replace("Space", "Spacja");
+  $("talk-key-row").hidden = !settings.pushToTalk;
+};
+
+function showColors() {
+  $("colors").replaceChildren(...COLORS.map((color, i) => {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.setAttribute("aria-label", `Kolor ${i + 1}`);
+    node.setAttribute("aria-pressed", String(i === settings.color));
+    node.style.setProperty("--avatar", color);
+    node.addEventListener("click", () => { save({ color: i }); showColors(); profileChanged(); });
+    return node;
+  }));
+}
+
+function profileChanged() {
+  if (peer) hello(peer.sid);
+  refresh();
+  chat.render();
+}
+
+async function changeSetting({ target }) {
+  const key = target.id.replace("set-", "");
+  if (key === "name") {
+    if (!target.value.trim()) return;
+    save({ name: target.value.trim() });
+    return profileChanged();
+  }
+  save({ [key]: target.type === "checkbox" ? target.checked : target.value });
+  if (key === "speakerId") useSpeaker();
+  if (key === "pushToTalk") { showTalkKey(); updateMicrophone(); }
+  const current = call;
+  if (["micId", "echo", "noise", "gain"].includes(key)) {
+    if (micTest) { stopMicTest(); await startMicTest(); }
+    if (current?.mic) {
+      try {
+        if ((await attachMicrophone(current)) && current.code) await current.voice.sender.replaceTrack(current.mic);
+      } catch (error) { toast(error.message); }
+    }
+  }
+  if (key === "cameraId" && current?.camera) await startCamera(current).catch(() => toast("Nie udało się włączyć tej kamery."));
+}
+
+async function startMicTest() {
+  $("mic-test").disabled = true; // drugie kliknięcie zostawiłoby włączony mikrofon
+  try {
+    const track = await openMicrophone();
+    const meter = createMeter(track);
+    micTest = { track, meter, timer: setInterval(() => ($("mic-level").value = Math.min(1, meter.read() * 6)), 60) };
+    $("mic-test").textContent = "Zakończ sprawdzanie";
+    if (!$("settings").open) stopMicTest();
+    else await listDevices(); // po zgodzie na mikrofon przeglądarka podaje nazwy urządzeń
+  } catch (error) { toast(error.message); }
+  $("mic-test").disabled = false;
+}
+
+function stopMicTest() {
+  if (!micTest) return;
+  clearInterval(micTest.timer);
+  micTest.track.stop();
+  micTest.meter.close();
+  micTest = null;
+  $("mic-level").value = 0;
+  $("mic-test").textContent = "Sprawdź mikrofon";
+}
+
+/* ---------- klawiatura ---------- */
+
+let choosingKey = false;
+
+function onKey(event) {
+  if (choosingKey) {
+    event.preventDefault();
+    choosingKey = false;
+    if (event.code !== "Escape") save({ talkKey: event.code });
+    return showTalkKey();
+  }
+  if (document.querySelector("dialog[open]") || event.target.closest("input:not([type=range]), textarea, select")) return;
+  if (settings.pushToTalk && event.code === settings.talkKey && call) {
+    event.preventDefault();
+    if (!talking) { talking = true; updateMicrophone(); }
+    return;
+  }
+  if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || call?.phase !== "active") return;
+  ({ KeyM: toggleMute, KeyD: toggleDeaf, KeyV: toggleCamera })[event.code]?.();
+}
+
+function stopTalking() {
+  if (talking) { talking = false; updateMicrophone(); }
+}
+
+/* ---------- start ---------- */
 
 async function copyLink() {
   try {
@@ -523,15 +1030,16 @@ async function copyLink() {
   }
 }
 
-/* ---------- start ---------- */
-
 async function enter(event) {
   event.preventDefault();
-  me.name = $("name").value.trim();
-  if (!me.name || room) return;
-  sound = new AudioContext(); // kliknięcie pozwala przeglądarce odtwarzać dzwonek
+  const name = $("name").value.trim();
+  if (!name || room) return;
+  save({ name });
+  unlock(); // kliknięcie pozwala przeglądarce odtwarzać dzwonek
   room = await openRoom(location.hash.slice(1));
-  try { localStorage.setItem("name", me.name); } catch { /* tryb prywatny */ }
+  await chat.open(room);
+  openChat(settings.chatOpen && innerWidth > 760);
+  useSpeaker();
   refresh();
   // Pierwsze połączenie WebRTC potrafi zatrzymać Chrome na kilka sekund. Lepiej teraz niż po odebraniu.
   setTimeout(() => {
@@ -543,21 +1051,56 @@ async function enter(event) {
 function start() {
   if (!isSecret(location.hash.slice(1))) history.replaceState(null, "", `#${randomId(32)}`);
   addEventListener("hashchange", () => location.reload());
-  if (window.top !== window || !window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection) {
+  if (window.top !== window || !window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection || !HTMLElement.prototype.showPopover) {
     $("unsupported").textContent = "Ta przeglądarka albo adres nie pozwala na rozmowy. Użyj aktualnego Chrome, Edge, Firefoksa lub Safari i adresu https.";
     $("unsupported").hidden = false;
     $("start").querySelector("button").disabled = true;
     return;
   }
-  try { $("name").value = localStorage.getItem("name") ?? ""; } catch { /* tryb prywatny */ }
+  $("name").value = settings.name;
   if (!navigator.mediaDevices.getDisplayMedia) {
     $("share").disabled = true;
-    $("share").textContent = "Ekran: tylko z komputera";
-    $("quality").hidden = true;
+    $("share").title = "Ekran można udostępniać tylko z komputera";
   }
-  $("start").addEventListener("submit", enter);
-  const clicks = { call: startCall, cancel: () => hangUp(), decline: () => hangUp(), accept, hangup: () => hangUp(), mute: toggleMute, share: toggleScreen, copy: copyLink, fullscreen: () => $("stage").requestFullscreen?.() };
+  if (!document.pictureInPictureEnabled) $("pip").hidden = true;
+
+  $("soundboard").append(...Object.entries(SOUNDBOARD).map(([name, { icon: symbol, label, play }]) => {
+    const node = document.createElement("button");
+    const picture = document.createElement("span");
+    picture.textContent = symbol;
+    node.type = "button";
+    node.append(picture, label);
+    node.addEventListener("click", () => { play(); tell({ type: "sound", name }); });
+    return node;
+  }));
+
+  const clicks = {
+    call: startCall, cancel: () => hangUp(), decline: () => hangUp(), accept, hangup: () => hangUp(),
+    mute: toggleMute, deafen: toggleDeaf, camera: toggleCamera,
+    share: openShareDialog, "share-options": openShareDialog, "share-start": startScreen, "share-stop": stopScreen, "share-close": () => $("share-dialog").close(),
+    fullscreen: () => (document.fullscreenElement ? document.exitFullscreen() : $("tile-screen").requestFullscreen?.()),
+    pip: () => $("remote-screen").requestPictureInPicture().catch(() => toast("Małe okno nie działa w tej przeglądarce.")),
+    "toggle-chat": () => openChat(!settings.chatOpen), "close-chat": () => openChat(false),
+    "open-settings": openSettings, "mic-test": () => (micTest ? stopMicTest() : startMicTest()),
+    "talk-key": () => { choosingKey = true; $("talk-key").textContent = "Naciśnij klawisz…"; },
+  };
   for (const [id, action] of Object.entries(clicks)) $(id).addEventListener("click", action);
+  for (const node of document.querySelectorAll("[data-copy]")) node.addEventListener("click", copyLink);
+  $("start").addEventListener("submit", enter);
+  $("share-dialog").addEventListener("change", changeStream);
+  $("settings").addEventListener("change", changeSetting);
+  $("settings").addEventListener("close", () => { stopMicTest(); choosingKey = false; });
+  $("remote-screen").addEventListener("dblclick", clicks.fullscreen);
+  addEventListener("keydown", onKey);
+  addEventListener("keyup", (event) => event.code === settings.talkKey && stopTalking());
+  addEventListener("blur", stopTalking);
+  document.addEventListener("visibilitychange", markRead);
+  let sleepTimer;
+  $("tile-screen").addEventListener("pointermove", () => {
+    $("tile-screen").classList.add("awake");
+    clearTimeout(sleepTimer);
+    sleepTimer = setTimeout(() => $("tile-screen").classList.remove("awake"), 2500);
+  });
 }
 
 start();
