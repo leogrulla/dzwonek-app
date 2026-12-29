@@ -1,12 +1,15 @@
 // Ustawienia zapamiętywane tylko w tej przeglądarce.
+import { randomId } from "./crypto.js";
+
 const DEFAULTS = {
   name: "",
+  person: randomId(), // stały numer osoby: po nim rozpoznajemy autora wiadomości i pamiętamy głośność
   // Losowe na start, żeby dwie osoby zwykle się różniły. Awatar -1 to własny obrazek zapisany w `image`.
   color: Math.floor(Math.random() * 8), avatar: Math.floor(Math.random() * 8), image: "", imageId: "",
   micId: "", speakerId: "", cameraId: "",
   echo: true, noise: true, gain: true,
   pushToTalk: false, talkKey: "Backquote",
-  sounds: true, voiceVolume: 100, streamVolume: 100,
+  sounds: true, volumes: {}, streamVolume: 100,
   resolution: "2160", fps: "60", priority: "motion",
   chatOpen: true,
 };
@@ -14,7 +17,7 @@ const DEFAULTS = {
 function load() {
   try {
     const saved = JSON.parse(localStorage.getItem("dzwonek") ?? "{}");
-    return Object.fromEntries(Object.entries(DEFAULTS).map(([key, value]) => [key, typeof saved[key] === typeof value ? saved[key] : value]));
+    return Object.fromEntries(Object.entries(DEFAULTS).map(([key, value]) => [key, saved[key] !== null && typeof saved[key] === typeof value ? saved[key] : value]));
   } catch {
     return { ...DEFAULTS };
   }

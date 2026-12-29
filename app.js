@@ -1,38 +1,38 @@
-import { createChat, previewKind } from "./chat.js";
-import { commitment, fingerprint, isSecret, openRoom, randomId, safetyCode } from "./crypto.js";
+import { createChat } from "./chat.js";
+import { isSecret, openRoom, randomId } from "./crypto.js";
+import { MAX_FILE, canReceive, dropIncoming, fileConfirmed, onFileData, sendFiles } from "./files.js";
+import { Link } from "./link.js";
 import { Mailbox } from "./mqtt.js";
 import { AVATARS, COLORS, icon, paintAvatar, save, settings } from "./settings.js";
-import { SOUNDBOARD, context, effect, ring, stopRinging, unlock } from "./sounds.js";
+import { createSoundboard } from "./soundboard.js";
+import { context, effect, ring, stopRinging, unlock } from "./sounds.js";
+import { volumeControl } from "./volume.js";
 
 const $ = (id) => document.getElementById(id);
 const RING_SECONDS = 45;
-const CONNECT_SECONDS = 30;
 const HELLO_SECONDS = 5;
 // Karty w tle budzą się nawet raz na minutę, więc nieobecność stwierdzamy dopiero po dłuższej ciszy.
 const PEER_TIMEOUT_SECONDS = 90;
+const RETRY_SECONDS = 15;
 // Publiczne skrzynki wiadomości. Używamy wszystkich naraz, więc wystarczy, że działa jedna.
 // Widzą tylko zaszyfrowane dane. Adresy muszą być też w Content-Security-Policy w index.html.
 const MAILBOXES = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
-// Serwer STUN mówi przeglądarce, jaki ma adres w internecie. Nie widzi rozmowy.
-const ICE_SERVERS = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }];
-// Największa przepływność streama w Mb/s: [do 30 kl./s, 60 kl./s].
+// Największa przepływność streama do jednej osoby w Mb/s: [do 30 kl./s, 60 kl./s].
 const STREAM_MEGABITS = { 720: [6, 12], 1080: [12, 25], 1440: [24, 45], 2160: [45, 80] };
-const MAX_FILE = 100_000_000;
-const MAX_RECEIVED = 1_000_000_000; // łącznie od otwarcia strony, żeby nie zapchać pamięci
-const CHUNK = 64 * 1024;
 
-const me = { sid: randomId(), tab: tabId(), muted: false, deaf: false, camera: false, screen: false, streamSound: false };
-let room; // klucz i numer pokoju z linku
+const me = { sid: randomId(), tab: tabId(), voice: null, muted: false, deaf: false, camera: false, screen: false, streamSound: false };
+let room; // klucz i numer kanału z linku
 let mailboxes = [];
 let farewell; // gotowe, zaszyfrowane pożegnanie: przy zamykaniu karty nie ma już czasu szyfrować
-let peer = null; // { sid, tab, name, color, lastSeen } drugiej osoby, gdy jest na stronie
-let lastPeer = { name: "", color: 1, avatar: 0 }; // ostatnio widziana osoba, do podpisów
-let face = null; // własny obrazek drugiej osoby: { id, data }
-let call = null; // trwająca rozmowa albo dzwonienie
 let sequence = 0;
 const seen = new Map(); // numery odebranych wiadomości od każdego nadawcy: usuwa kopie i odtworzone nagrania
+const peers = new Map(); // sid -> osoba, która na pewno jest teraz na stronie
+const heard = new Map(); // sid -> kiedy; ktoś się odezwał, ale jeszcze nie dowiódł, że to nie stare nagranie
+const faces = new Map(); // numer obrazka -> własny awatar
+let voice = null; // nasz udział w rozmowie: { phase: "outgoing" | "active", mic, camera, screen, timers, ... }
+let ringing = null; // { sid, seq, timer }: ktoś do nas dzwoni
 
-// Ten sam identyfikator po odświeżeniu karty, żeby wracająca osoba nie była brana za trzecią.
+// Ten sam identyfikator po odświeżeniu karty, żeby wracająca osoba nie była widoczna podwójnie.
 function tabId() {
   try {
     if (!sessionStorage.getItem("tab")) sessionStorage.setItem("tab", randomId());
@@ -42,62 +42,170 @@ function tabId() {
   }
 }
 
+const everyone = () => [...peers.values()];
+const linked = () => everyone().filter((peer) => peer.link);
+const links = () => linked().map((peer) => peer.link);
+const talkers = () => everyone().filter((peer) => peer.voice);
+const plural = (count, one, few, many) => (count === 1 ? one : count % 10 >= 2 && count % 10 <= 4 && !(count % 100 >= 12 && count % 100 <= 14) ? few : many);
+const listed = (names) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} i ${names.at(-1)}` : names[0] ?? "");
+
 /* ---------- wygląd ---------- */
 
-let received = 0;
 let unread = 0;
 
+function phaseNow() {
+  if (!room) return "start";
+  return voice?.phase ?? (ringing ? "incoming" : "lobby");
+}
+
 function refresh() {
-  const phase = room ? call?.phase ?? "lobby" : "start";
-  const inCall = phase === "active";
-  const theirs = call?.remote ?? {};
+  const phase = phaseNow();
   document.body.dataset.phase = phase;
-  const people = { me: settings, peer: lastPeer };
-  for (const [who, person] of Object.entries(people)) {
-    for (const node of document.querySelectorAll(`[data-name="${who}"]`)) node.textContent = person.name || "Znajomy";
-    for (const node of document.querySelectorAll(`[data-avatar="${who}"]`)) paintAvatar(node, person);
-    const state = who === "me" ? me : theirs;
-    const flags = [];
-    if (state.deaf) flags.push(["ear-off", "Ogłuszenie"]);
-    else if (state.muted) flags.push(["mic-off", "Wyciszony mikrofon"]);
-    for (const node of document.querySelectorAll(`[data-flags="${who}"]`)) node.replaceChildren(...flags.map(([name, label]) => icon(name, label)));
-  }
-  $("member-peer").classList.toggle("away", !peer && !inCall);
-  const note = (screen) => (screen ? "Streamuje" : inCall ? "W rozmowie" : "Online");
-  $("peer-note").textContent = peer || inCall ? note(theirs.screen) : "Offline";
-  $("me-note").textContent = note(me.screen);
-  $("member-peer").classList.toggle("streaming", theirs.screen === true);
+  for (const node of document.querySelectorAll('[data-name="me"]')) node.textContent = settings.name;
+  for (const node of document.querySelectorAll('[data-avatar="me"]')) paintAvatar(node, settings);
+  for (const node of document.querySelectorAll('[data-flags="me"]')) node.replaceChildren(...flags(me));
+  $("me-note").textContent = me.screen ? "Streamuje" : voice ? "W rozmowie" : "Online";
   $("member-me").classList.toggle("streaming", me.screen);
-  // Pasek pod obrazem należy do tego, kto streamuje.
-  const host = me.screen && !theirs.screen ? "me" : "peer";
-  paintAvatar($("bar-avatar"), people[host]);
-  $("bar-avatar").classList.toggle("on-air", me.screen || theirs.screen === true);
-  $("bar-title").textContent = theirs.screen ? `${lastPeer.name} streamuje ekran` : me.screen ? "Streamujesz ekran" : `Rozmowa z: ${lastPeer.name}`;
-  $("peer-status").textContent = peer ? `${peer.name} jest na miejscu` : "Czekam na drugą osobę";
-  $("lobby-hint").textContent = peer ? "Zadzwoń albo napisz na czacie." : "Wyślij znajomemu link. Gdy go otworzy, pojawi się tutaj.";
-  $("call").disabled = !peer;
-  if (!inCall) $("call-state").textContent = { outgoing: "Dzwonię…", incoming: "Ktoś dzwoni" }[phase] ?? "Poza rozmową";
+  for (const peer of peers.values()) refreshPeer(peer);
+  $("member-count").textContent = peers.size + 1;
+
+  const online = everyone();
+  const talking = talkers();
+  if (phase === "lobby") {
+    const shown = talking.length ? talking : online;
+    paintFaces($("lobby-faces"), shown.length ? shown : [settings]);
+    $("lobby").classList.toggle("alone", !shown.length);
+    $("peer-status").textContent = talking.length ? "Trwa rozmowa" : !online.length ? "Czekam na znajomych" : online.length === 1 ? `${online[0].name} jest na miejscu` : `${online.length} ${plural(online.length, "osoba", "osoby", "osób")} na miejscu`;
+    $("lobby-hint").textContent = talking.length ? `W środku: ${listed(talking.map(({ name }) => name))}.` : online.length ? "Zadzwoń albo napisz na czacie." : "Wyślij im link. Gdy go otworzą, pojawią się tutaj.";
+    $("call-label").textContent = talking.length ? "Dołącz" : "Zadzwoń";
+    $("call").disabled = !online.length;
+  }
+  if (phase === "incoming") {
+    const caller = peers.get(ringing.sid);
+    paintAvatar($("incoming-face"), caller);
+    $("incoming-title").textContent = `Dzwoni ${caller.name}`;
+  }
+  if (phase === "outgoing") {
+    paintFaces($("outgoing-faces"), online);
+    $("outgoing-title").textContent = online.length === 1 ? `Dzwonię: ${online[0].name}` : "Dzwonię do wszystkich";
+  }
 
   press("mute", me.muted || me.deaf);
   press("deafen", me.deaf);
   press("camera", me.camera);
   press("share", me.screen);
-  $("tile-screen").hidden = !theirs.screen;
   $("tile-share").hidden = !me.screen;
-  $("remote-camera").hidden = !theirs.camera;
   $("local-camera").hidden = !me.camera;
-  $("stage").classList.toggle("watching", theirs.screen === true);
-  $("stream-silent").hidden = theirs.streamSound === true;
-  $("stream-volume").closest("label").hidden = !theirs.streamSound;
-  if (!theirs.screen) {
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
-  }
+  if (phase === "active") refreshCall();
+  arrange();
   showTitle();
 }
 
+function refreshCall() {
+  const inside = linked();
+  const watched = peers.get(voice.watching);
+  $("tile-screen").hidden = !watched;
+  $("stage").classList.toggle("watching", Boolean(watched));
+  if (watched) {
+    $("screen-name").textContent = watched.name;
+    $("stream-silent").hidden = watched.link.remote.streamSound;
+    $("stream-volume").hidden = !watched.link.remote.streamSound;
+  } else {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  }
+  // Pasek pod obrazem należy do tego, kogo oglądamy.
+  const host = watched ?? (me.screen ? settings : inside[0] ?? settings);
+  paintAvatar($("bar-avatar"), host);
+  $("bar-avatar").classList.toggle("on-air", Boolean(watched) || me.screen);
+  $("bar-title").textContent = watched ? `${watched.name} streamuje ekran` : me.screen ? "Streamujesz ekran" : inside.length > 1 ? `Rozmowa: ${inside.length + 1} ${plural(inside.length + 1, "osoba", "osoby", "osób")}` : `Rozmowa z: ${inside[0]?.name ?? "…"}`;
+
+  const connected = inside.filter(({ link }) => link.connected);
+  const weak = inside.some(({ link }) => link.weak);
+  $("call-state").textContent = weak ? "Słabe połączenie, wznawiam…" : connected.length ? "Rozmowa trwa" : "Łączę…";
+  $("status").classList.toggle("connected", !weak && connected.length > 0);
+
+  const coded = inside.filter(({ link }) => link.code);
+  $("code-line").hidden = !coded.length;
+  $("code").textContent = coded.length === 1 ? coded[0].link.code : `${coded.length} ${plural(coded.length, "osoba", "osoby", "osób")}`;
+  $("codes").replaceChildren(...coded.map(({ name, link }) => {
+    const row = document.createElement("li");
+    const code = document.createElement("b");
+    code.textContent = link.code;
+    row.append(name, code);
+    return row;
+  }));
+}
+
+function flags(state) {
+  if (state.deaf) return [icon("ear-off", "Ogłuszenie")];
+  return state.muted ? [icon("mic-off", "Wyciszony mikrofon")] : [];
+}
+
+function paintFaces(box, people) {
+  const shown = people.slice(0, 6);
+  while (box.children.length > shown.length) box.lastChild.remove();
+  while (box.children.length < shown.length) box.append(Object.assign(document.createElement("span"), { className: "avatar huge" }));
+  shown.forEach((person, i) => paintAvatar(box.children[i], person));
+}
+
+/* Każda osoba ma wiersz na liście i kafelek w rozmowie. */
+
+function createViews(peer) {
+  const copy = (id) => $(id).content.firstElementChild.cloneNode(true);
+  peer.member = copy("member-template");
+  peer.tile = copy("tile-template");
+  peer.audio = new Audio();
+  peer.output = new Output(peer.audio, () => settings.volumes[peer.person] ?? 100);
+  peer.tile.querySelector(".tile-tools").append(volumeControl(`Głośność: ${peer.name}`, {
+    get: () => settings.volumes[peer.person] ?? 100,
+    set: (percent) => {
+      // Pamiętamy głośność ostatnich 50 osób.
+      save({ volumes: Object.fromEntries([...Object.entries(settings.volumes).filter(([person]) => person !== peer.person), [peer.person, percent]].slice(-50)) });
+      peer.output.apply();
+    },
+  }));
+  peer.tile.querySelector(".watch").addEventListener("click", () => watch(peer.sid));
+  $("members").append(peer.member);
+}
+
+function refreshPeer(peer) {
+  const remote = peer.link?.remote ?? {};
+  for (const root of [peer.member, peer.tile]) {
+    root.querySelector(".name").textContent = peer.name;
+    paintAvatar(root.querySelector(".avatar"), peer);
+    root.querySelector("[data-flags]").replaceChildren(...flags(remote));
+  }
+  peer.member.querySelector(".note").textContent = remote.screen ? "Streamuje" : peer.voice ? "W rozmowie" : "Online";
+  peer.member.classList.toggle("streaming", remote.screen === true);
+  peer.tile.querySelector("video").hidden = !remote.camera;
+  peer.tile.querySelector(".watch").hidden = !remote.screen || voice?.watching === peer.sid;
+  if (peer.link && !peer.tile.isConnected) $("tile-me").before(peer.tile);
+  if (!peer.link && peer.tile.isConnected) peer.tile.remove();
+}
+
+// Szuka takiej liczby kolumn, przy której kafelki są największe.
+function arrange() {
+  const stage = $("stage");
+  const count = [...$("people").children].filter((tile) => !tile.hidden).length;
+  const gap = 11;
+  const width = stage.clientWidth - 26;
+  const height = stage.clientHeight - 26;
+  if (!count || width < 0 || stage.classList.contains("watching")) return;
+  let best = { area: 0 };
+  for (let across = 1; across <= count; across++) {
+    const down = Math.ceil(count / across);
+    const cell = [(width - gap * (across - 1)) / across, (height - gap * (down - 1)) / down];
+    const w = Math.min(cell[0], (cell[1] * 16) / 9, 760);
+    const h = Math.min(cell[1], w * 1.1, Math.max((w * 9) / 16, innerWidth < 760 ? cell[1] : 0));
+    if (w * h > best.area) best = { area: w * h, w, h };
+  }
+  stage.style.setProperty("--w", `${Math.floor(best.w)}px`);
+  stage.style.setProperty("--h", `${Math.floor(best.h)}px`);
+}
+
 function showTitle() {
-  document.title = call?.phase === "incoming" ? "📞 Dzwoni telefon!" : unread ? `(${unread}) Dzwonek` : "Dzwonek";
+  document.title = ringing ? "📞 Dzwoni telefon!" : unread ? `(${unread}) Dzwonek` : "Dzwonek";
   $("unread").hidden = !unread;
   $("unread").textContent = unread;
 }
@@ -133,24 +241,38 @@ let receiving = Promise.resolve();
 const pack = (type, body, to) => room.seal({ ...body, type, from: me.sid, to, seq: ++sequence });
 const publish = (data) => mailboxes.forEach((mailbox) => mailbox.publish(data));
 
-function send(type, body = {}, to = peer?.sid ?? null) {
+function send(type, body, to) {
   const data = pack(type, body, to);
   sending = sending.then(async () => publish(await data));
 }
 
-const hello = (to) => send("hello", { name: settings.name, color: settings.color, avatar: settings.avatar, imageId: settings.imageId, tab: me.tab, call: call?.id }, to);
+// Jedno powitanie dla wszystkich. Lista „słyszę was” dowodzi każdej wymienionej osobie, że jesteśmy tu teraz,
+// a nie że ktoś odtwarza stare nagranie: numer sid jest nowy przy każdym otwarciu strony.
+function hello() {
+  clearTimeout(helloTimer);
+  helloTimer = null;
+  send("hello", { name: settings.name, color: settings.color, avatar: settings.avatar, imageId: settings.imageId, person: settings.person, tab: me.tab, voice: me.voice, knows: [...new Set([...peers.keys(), ...heard.keys()])] }, null);
+}
+
+// Rozrzut w czasie, żeby na wejście jednej osoby nie odpowiadali wszyscy w tej samej chwili.
+let helloTimer = null;
+const helloSoon = () => (helloTimer ??= setTimeout(hello, 20 + Math.random() * 20 * Math.min(peers.size, 20)));
 
 async function connect() {
   farewell = await pack("gone", {}, null);
-  mailboxes = MAILBOXES.map((url) => new Mailbox(url, `dzwonek/v1/${room.id}`, `dz${randomId(15).replace(/[-_]/g, "0")}`, { onOpen: () => hello(null), onMessage: receive, onState: showConnection }));
+  mailboxes = MAILBOXES.map((url) => new Mailbox(url, `dzwonek/v2/${room.id}`, `dz${randomId(15).replace(/[-_]/g, "0")}`, { onOpen: hello, onMessage: receive, onState: showConnection }));
   setInterval(() => {
-    if (peer && Date.now() - peer.lastSeen > PEER_TIMEOUT_SECONDS * 1000) peerGone();
-    hello(peer?.sid ?? null);
-    if (peer) chat.resend();
+    const limit = Date.now() - PEER_TIMEOUT_SECONDS * 1000;
+    for (const [sid, time] of heard) if (time < limit) heard.delete(sid);
+    // Rozmowa płynie bezpośrednio, więc cisza w skrzynkach jej nie przerywa.
+    for (const peer of peers.values()) if (peer.lastSeen < limit && !peer.link?.connected) removePeer(peer);
+    hello();
+    matchLinks();
+    chat.resend();
   }, HELLO_SECONDS * 1000);
   addEventListener("pagehide", () => {
     publish(farewell);
-    clearCall();
+    clearVoice();
   });
   addEventListener("pageshow", (event) => event.persisted && location.reload());
 }
@@ -172,78 +294,104 @@ function receive(data) {
     const numbers = seen.get(message.from);
     if (numbers.has(message.seq)) return;
     numbers.add(message.seq);
-    await onPeer(message);
+    onMessage(message);
   }).catch((error) => console.warn("Pominięta wiadomość:", error));
 }
 
-function peerGone() {
-  peer = null;
-  // Rozmowa płynie bezpośrednio, więc cisza w skrzynkach jej nie przerywa.
-  if (call && call.phase !== "active") finish("Druga osoba się rozłączyła.");
-  else refresh();
+function onMessage(message) {
+  const { type, from } = message;
+  if (type === "hello") return onHello(message);
+  const peer = peers.get(from);
+  if (!peer) return;
+  if (type === "gone") return removePeer(peer);
+  if (message.to === null) return;
+  if (type === "chat") chat.receive(message.data, peer);
+  else if (type === "want-face") settings.avatar === -1 && send("face", { id: settings.imageId, data: settings.image }, from);
+  else if (type === "face") onFace(message, peer);
+  else if (type === "ring") onRing(peer, message.seq);
+  else if (type === "decline") onDecline(peer);
+  else if (message.link !== undefined) onSignal(message, peer);
 }
 
 function onHello(message) {
-  if (peer && peer.sid !== message.from && peer.tab !== message.tab) return send("full", {}, message.from);
-  if (message.to === null) return hello(message.from);
-  // Odpowiedź skierowana do nas dowodzi, że druga strona jest tu teraz, a nie że ktoś odtwarza stare nagranie.
-  if (call && (call.peerSid !== message.from || (call.phase === "active" && message.call !== call.id))) finish("Druga osoba się rozłączyła.");
-  const known = peer;
-  const name = String(message.name).slice(0, 30);
+  const { from } = message;
+  if (!Array.isArray(message.knows) || typeof message.person !== "string" || message.person.length > 40) return;
+  if (!message.knows.includes(me.sid)) {
+    // Jeszcze nas nie zna. Odpowiadamy, a wpuścimy go na listę, gdy wymieni nasz numer.
+    if (!peers.has(from)) {
+      if (heard.size > 200) heard.delete(heard.keys().next().value);
+      heard.set(from, Date.now());
+      helloSoon();
+    }
+    return;
+  }
+  let peer = peers.get(from);
+  // Kopie z trzech skrzynek mogą przyjść w innej kolejności, więc starsze powitanie pomijamy.
+  if (peer && message.seq < peer.seq) return;
+  const fresh = !peer;
+  if (fresh) {
+    for (const other of everyone()) if (other.tab === message.tab) removePeer(other); // odświeżona karta
+    peer = { sid: from, person: message.person, tab: message.tab, early: [], retryAt: 0 };
+    peers.set(from, peer);
+    heard.delete(from);
+  }
   const color = COLORS[message.color] ? message.color : 0;
   const avatar = message.avatar === -1 || AVATARS[message.avatar] ? message.avatar : 0;
   const imageId = String(message.imageId).slice(0, 20);
+  const next = { name: String(message.name).slice(0, 30) || "Znajomy", color, avatar, imageId, image: faces.get(imageId) ?? "", voice: typeof message.voice === "string" ? message.voice.slice(0, 40) : null };
+  const changed = Object.keys(next).some((key) => peer[key] !== next[key]);
+  Object.assign(peer, next, { seq: message.seq, lastSeen: Date.now() });
   // Obrazek jest za duży na każde powitanie, więc prosimy o niego raz, a gdyby nie doszedł, przy następnym powitaniu.
-  if (avatar === -1 && face?.id !== imageId) send("want-face", {}, message.from);
-  peer = { sid: message.from, tab: message.tab, name, color, avatar, imageId, lastSeen: Date.now() };
-  $("server").textContent = "";
-  if (known?.sid !== peer.sid) {
-    hello(message.from); // żeby druga strona też zobaczyła nas od razu, a nie przy następnym powitaniu
+  if (avatar === -1 && !peer.image) send("want-face", {}, from);
+  if (fresh) {
+    createViews(peer);
+    helloSoon(); // żeby druga strona też zobaczyła nas od razu
     chat.resend();
-  } else if (known.name === name && known.color === color && known.avatar === avatar && known.imageId === imageId) return;
-  showPeer();
-}
-
-function showPeer() {
-  const { name, color, avatar, imageId } = peer;
-  lastPeer = { name, color, avatar, image: face?.id === imageId ? face.data : "" };
+  }
+  stopRingingIfOver();
+  if (!changed) return;
+  matchLinks();
   refresh();
   chat.render();
 }
 
-async function onPeer(message) {
-  if (message.type === "hello") return onHello(message);
-  if (message.type === "gone" && message.from === peer?.sid) {
-    if (call) finish("Druga osoba się rozłączyła.");
-    return peerGone();
-  }
-  if (message.to === null) return;
-  if (message.type === "full" && !peer) return ($("server").textContent = "W tym kanale są już dwie osoby.");
-  if (message.from !== peer?.sid) return;
-  if (message.type === "chat") return chat.receive(message.data);
-  if (message.type === "want-face") return settings.avatar === -1 && send("face", { id: settings.imageId, data: settings.image });
-  if (message.type === "face") {
-    if (message.id !== peer.imageId || typeof message.data !== "string" || message.data.length > 40_000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(message.data)) return;
-    face = { id: message.id, data: message.data };
-    return showPeer();
-  }
-  if (message.type === "ring") return onRing(message);
-  if (!call || message.call !== call.id || message.from !== call.peerSid) return;
-  // Po zamknięciu połączenia Chrome nigdy nie kończy rozpoczętych operacji WebRTC, więc nie wolno na nie czekać.
-  if (Object.hasOwn(handlers, message.type)) await Promise.race([handlers[message.type](message, call), call.ended]);
+function onFace({ id, data }, peer) {
+  if (id !== peer.imageId || typeof data !== "string" || data.length > 40_000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data)) return;
+  if (faces.size >= 100) faces.delete(faces.keys().next().value);
+  faces.set(id, data);
+  peer.image = data;
+  refresh();
+  chat.render();
 }
 
-/* ---------- czat ---------- */
+function removePeer(peer) {
+  if (!peers.delete(peer.sid)) return;
+  peer.voice = null;
+  peer.link?.close("left");
+  peer.member.remove();
+  peer.tile.remove();
+  peer.output.attach(null);
+  if (voice?.phase === "outgoing" && !peers.size) leave("Nikogo już nie ma na kanale.");
+  stopRingingIfOver();
+  refresh();
+}
+
+/* ---------- czat, pliki i dźwięki ---------- */
 
 const chat = createChat({
-  peerInfo: () => lastPeer,
+  people: everyone,
+  findPerson: (person) => everyone().find((peer) => peer.person === person),
   // W rozmowie czat idzie bezpośrednio, a poza nią przez zaszyfrowane skrzynki.
-  deliver(data) {
-    if (call?.code && call.control?.readyState === "open") call.control.send(JSON.stringify({ type: "chat", data }));
-    else if (peer) send("chat", { data });
+  deliver(data, peer) {
+    if (peer.link?.code && peer.link.control.readyState === "open") peer.link.tell({ type: "chat", data });
+    else send("chat", { data }, peer.sid);
   },
-  filesReady,
-  onFiles: sendFiles,
+  filesReady() {
+    if (links().some(canReceive)) return true;
+    toast("Pliki idą bezpośrednio do znajomych, więc wyślesz je w trakcie rozmowy. Zadzwoń i kliknij Wyślij jeszcze raz.");
+    return false;
+  },
+  onFiles: (files) => sendFiles(files, linked().filter(({ link }) => canReceive(link)), chat),
   maxFile: MAX_FILE,
   toast,
   onIncoming() {
@@ -254,13 +402,9 @@ const chat = createChat({
   },
 });
 
-/* ---------- dzwonienie i odbieranie ---------- */
+const soundboard = createSoundboard({ everyone: links, silent: () => me.deaf, toast });
 
-function newCall(id, role, phase) {
-  call = { id, role, phase, peerSid: peer.sid, nonce: randomId(), candidates: [], timers: {}, remote: {}, inbox: [], fileQueue: Promise.resolve() };
-  call.ended = new Promise((resolve) => (call.end = resolve));
-  return call;
-}
+/* ---------- wchodzenie do rozmowy i wychodzenie ---------- */
 
 const deviceId = (id) => (id ? { deviceId: { ideal: id } } : {});
 
@@ -280,383 +424,273 @@ async function openMicrophone() {
 
 async function attachMicrophone(current) {
   const mic = await openMicrophone();
-  if (current !== call) {
+  if (current !== voice) {
     mic.stop();
     return false;
   }
-  useMicrophone(current, mic);
+  current.mic?.stop();
+  current.meter?.close();
+  current.mic = mic;
+  current.meter = createMeter(mic);
+  mic.onended = () => toast("Mikrofon został odłączony. Inni Cię nie słyszą.");
+  updateMicrophone();
   return true;
 }
 
-function useMicrophone(current, mic) {
-  current.mic?.stop();
-  current.mic = mic;
-  current.meter = createMeter(mic);
-  mic.onended = () => toast("Mikrofon został odłączony. Druga osoba Cię nie słyszy.");
-  updateMicrophone();
-}
-
-async function startCall() {
-  if (call || !peer) return;
-  const current = newCall(randomId(), "caller", "outgoing");
+// Wchodzimy do rozmowy. Gdy nikogo w niej nie ma, dzwonimy do wszystkich obecnych.
+async function enterVoice() {
+  if (voice || !peers.size) return;
+  const calling = !talkers().length;
+  const current = (voice = { phase: calling ? "outgoing" : "active", timers: {}, watching: null, declined: new Set() });
+  stopRingingFor();
   refresh();
+  if (!calling) $("call-state").textContent = "Czekam na mikrofon…";
   try {
     if (!(await attachMicrophone(current))) return;
   } catch (error) {
-    return finish(error.message);
+    return leave(error.message);
   }
-  current.rang = true;
-  send("ring", { call: current.id });
-  ring("outgoing");
-  current.timers.ring = setTimeout(() => hangUp("Nikt nie odebrał."), RING_SECONDS * 1000);
+  if (!talkers().length && !calling) return leave("Rozmowa już się skończyła.");
+  me.voice = randomId(); // dopiero teraz inni mogą się z nami łączyć
+  hello();
+  if (calling && !talkers().length) {
+    current.rang = everyone().map(({ sid }) => sid);
+    for (const sid of current.rang) send("ring", {}, sid);
+    ring("outgoing");
+    current.timers.ring = setTimeout(() => leave("Nikt nie odebrał."), RING_SECONDS * 1000);
+  }
+  matchLinks();
 }
 
-function onRing(message) {
-  if (call?.phase === "outgoing") {
-    // Obie osoby zadzwoniły naraz: jedna z nich po prostu odbiera.
-    if (call.rang && me.sid < peer.sid) return;
-    const mic = call.mic;
-    clearCall({ keepMicrophone: true });
-    const current = newCall(message.call, "callee", "incoming");
-    if (mic) useMicrophone(current, mic);
-    return void accept();
-  }
-  if (call) return send("bye", { call: message.call });
-  newCall(message.call, "callee", "incoming");
-  call.timers.ring = setTimeout(() => finish("Nieodebrane połączenie."), (RING_SECONDS + 5) * 1000);
+function onRing(peer, seq) {
+  if (voice || ringing || callIsOver(peer, seq)) return;
+  ringing = { sid: peer.sid, seq, timer: setTimeout(() => { stopRingingFor(); toast("Nieodebrane połączenie."); refresh(); }, (RING_SECONDS + 5) * 1000) };
   $("settings").close(); // otwarte okno blokowałoby przycisk „Odbierz”
   ring("incoming");
   refresh();
 }
 
-async function accept() {
-  const current = call;
-  if (current?.phase !== "incoming") return;
-  clearTimeout(current.timers.ring);
+function stopRingingFor() {
+  if (!ringing) return;
+  clearTimeout(ringing.timer);
+  ringing = null;
   stopRinging();
-  current.phase = "active";
-  $("call-state").textContent = "Czekam na mikrofon…";
-  refresh();
-  try {
-    if (!current.mic && !(await attachMicrophone(current))) return;
-  } catch (error) {
-    return hangUp(error.message);
-  }
-  activate(current);
-  send("accept", { call: current.id });
 }
 
-function activate(current) {
-  stopRinging();
-  current.phase = "active";
-  $("call-state").textContent = "Łączę…";
-  current.timers.connect = setTimeout(() => hangUp(current.pc?.connectionState === "connected" ? "Rozmowa przerwana: nie udało się potwierdzić, że jest bezpieczna." : "Nie udało się połączyć. Sieć jednej z osób blokuje bezpośrednie rozmowy. Spróbujcie na innym Wi-Fi albo na internecie z telefonu."), CONNECT_SECONDS * 1000);
+// Wiadomości mogą przyjść w innej kolejności, więc liczy się tylko powitanie wysłane po dzwonku.
+const callIsOver = (peer, seq) => !peer || (peer.seq > seq && !peer.voice);
+
+function stopRingingIfOver() {
+  if (!ringing || !callIsOver(peers.get(ringing.sid), ringing.seq)) return;
+  stopRingingFor();
   refresh();
 }
 
-function hangUp(text) {
-  if (!call) return;
-  send("bye", { call: call.id }, call.peerSid);
-  finish(text);
+function decline() {
+  if (!ringing) return;
+  send("decline", {}, ringing.sid);
+  stopRingingFor();
+  refresh();
 }
 
-function finish(text) {
-  if (call?.since) effect("leave");
-  clearCall();
+function onDecline(peer) {
+  if (voice?.phase !== "outgoing") return;
+  voice.declined.add(peer.sid);
+  if (voice.rang?.every((sid) => voice.declined.has(sid) || !peers.has(sid))) leave("Połączenie odrzucone.");
+}
+
+function leave(text) {
+  if (!voice) return;
+  if (voice.since) effect("leave");
+  clearVoice();
+  hello();
   refresh();
   if (text) toast(text);
 }
 
-function clearCall({ keepMicrophone = false } = {}) {
+function clearVoice() {
+  stopRingingFor();
   stopRinging();
-  if (!call) return;
-  const old = call;
-  call = null;
-  old.end();
+  if (!voice) return;
+  const old = voice;
+  voice = null;
+  me.voice = null;
+  for (const link of links()) link.close("me");
   Object.values(old.timers).forEach((timer) => { clearTimeout(timer); clearInterval(timer); });
-  if (!keepMicrophone) old.mic?.stop();
+  old.mic?.stop();
   old.meter?.close();
   old.camera?.stop();
   old.screen?.getTracks().forEach((track) => track.stop());
-  old.pc?.close();
   old.wakeLock?.release().catch(() => {});
-  if (old.incoming) chat.updateFile(old.incoming.id, { failed: true });
   Object.assign(me, { camera: false, screen: false, streamSound: false });
-  for (const output of Object.values(outputs)) output.attach(null);
-  for (const id of ["remote-screen", "remote-camera", "local-camera"]) $(id).srcObject = null;
+  streamOutput.attach(null);
+  $("remote-screen").srcObject = $("local-camera").srcObject = null;
   $("share-dialog").close();
   $("soundboard").hidePopover();
+  $("codes-box").hidePopover();
   $("code-line").hidden = true;
-  $("status").classList.remove("connected");
+  $("tile-screen").hidden = true;
+  $("stage").classList.remove("watching");
   for (const id of ["code", "timer", "ping", "screen-info", "share-info"]) $(id).textContent = "";
   for (const node of document.querySelectorAll(".speaking")) node.classList.remove("speaking");
 }
 
-/* ---------- WebRTC ---------- */
+/* ---------- połączenia z każdą osobą w rozmowie ---------- */
 
-function createPeerConnection(current) {
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, bundlePolicy: "max-bundle" });
-  current.pc = pc;
-  pc.onicecandidate = ({ candidate }) => {
-    if (candidate) send("ice", { call: current.id, candidate: candidate.toJSON() }, current.peerSid);
-  };
-  pc.ontrack = ({ track, transceiver }) => {
-    if (current !== call) return;
-    const attach = [
-      () => outputs.voice.attach(track),
-      () => ($("remote-screen").srcObject = new MediaStream([track])),
-      () => outputs.stream.attach(track),
-      () => ($("remote-camera").srcObject = new MediaStream([track])),
-    ][Number(transceiver.mid)];
-    attach?.();
-  };
-  // Kanały danych biegną tym samym zaszyfrowanym połączeniem co głos.
-  current.control = pc.createDataChannel("control", { negotiated: true, id: 0 });
-  current.control.onopen = () => tellState();
-  current.control.onmessage = ({ data }) => (current.code ? onControl(data, current) : current.inbox.length < 100 && current.inbox.push(data));
-  // Zamyka się od razu, gdy druga strona się rozłączy, także przy niedziałających skrzynkach.
-  current.control.onclose = () => current === call && finish("Rozmowa zakończona.");
-  current.files = pc.createDataChannel("files", { negotiated: true, id: 1 });
-  current.files.binaryType = "arraybuffer";
-  current.files.bufferedAmountLowThreshold = 1_000_000;
-  current.files.onmessage = ({ data }) => current === call && current.code && onFileData(data, current);
-  pc.onconnectionstatechange = () => current === call && onConnection(current);
-  return pc;
-}
+const linkKey = (peer) => [me.voice, peer.voice].sort().join("|");
 
-// Stałe tory: głos, obraz ekranu, dźwięk ekranu, kamera. Włączanie ich nie wymaga ponownego uzgadniania.
-const TRACKS = ["audio", "video", "audio", "video"];
-
-function adoptTracks(current) {
-  [current.voice, current.screenVideo, current.screenSound, current.cameraVideo] = current.pc.getTransceivers();
-  const codecs = RTCRtpReceiver.getCapabilities?.("video")?.codecs;
-  if (!codecs || !current.screenVideo.setCodecPreferences) return;
-  // H.264 pierwszy, bo karty graficzne kodują go sprzętowo. Pozostałe liczy procesor i 4K nie nadąża.
-  const order = ["video/H264", "video/VP9", "video/VP8", "video/AV1"];
-  const rank = (codec) => (order.indexOf(codec.mimeType) + order.length + 1) % (order.length + 1);
-  for (const transceiver of [current.screenVideo, current.cameraVideo]) transceiver.setCodecPreferences([...codecs].sort((a, b) => rank(a) - rank(b)));
-}
-
-// Domyślnie przeglądarki ściskają dźwięk do mono jak telefon. Dźwięk ekranu ma być stereo i w dobrej jakości.
-function withStereoStream(description) {
-  const parts = description.sdp.split(/(?=^m=)/m);
-  parts[3] = parts[3]?.replace(/^(a=fmtp:\d+ .*useinbandfec=1.*?)\r$/m, "$1;stereo=1;sprop-stereo=1;maxaveragebitrate=256000\r");
-  return { type: description.type, sdp: parts.join("") };
-}
-
-async function sendOffer(current, options) {
-  await current.pc.setLocalDescription(withStereoStream(await current.pc.createOffer(options)));
-  const sdp = current.pc.localDescription.sdp;
-  current.callerPrint = fingerprint(sdp);
-  if (current === call) send("offer", { call: current.id, sdp, commit: await commitment(current.nonce, current.callerPrint) }, current.peerSid);
-}
-
-async function setRemote(current, type, sdp) {
-  const print = fingerprint(sdp);
-  if (current.remotePrint && current.remotePrint !== print) throw new Error("Zmieniony certyfikat");
-  current.remotePrint = print;
-  await current.pc.setRemoteDescription({ type, sdp });
-  for (const candidate of current.candidates.splice(0)) await current.pc.addIceCandidate(candidate).catch(() => {});
-}
-
-const handlers = {
-  async accept(_message, current) {
-    if (current.role !== "caller" || current.pc) return;
-    clearTimeout(current.timers.ring);
-    activate(current);
-    const pc = createPeerConnection(current);
-    for (const kind of TRACKS) pc.addTransceiver(kind, { direction: "sendrecv" });
-    adoptTracks(current);
-    await sendOffer(current);
-  },
-
-  async offer(message, current) {
-    if (current.role !== "callee" || current.phase !== "active" || !current.mic) return;
-    const first = !current.pc;
-    if (first) {
-      createPeerConnection(current);
-      current.commit = message.commit;
-    }
-    await setRemote(current, "offer", message.sdp);
-    if (first) {
-      adoptTracks(current);
-      for (const transceiver of current.pc.getTransceivers()) transceiver.direction = "sendrecv";
-    }
-    await current.pc.setLocalDescription(withStereoStream(await current.pc.createAnswer()));
-    if (current !== call) return;
-    const sdp = current.pc.localDescription.sdp;
-    current.calleePrint = fingerprint(sdp);
-    send("answer", { call: current.id, sdp, nonce: current.nonce }, current.peerSid);
-  },
-
-  async answer(message, current) {
-    if (current.role !== "caller" || current.pc?.signalingState !== "have-local-offer") return;
-    await setRemote(current, "answer", message.sdp);
-    if (current.code) return;
-    send("reveal", { call: current.id, nonce: current.nonce }, current.peerSid);
-    await showCode(current, { callerPrint: current.callerPrint, calleePrint: current.remotePrint, callerNonce: current.nonce, calleeNonce: message.nonce });
-  },
-
-  async reveal(message, current) {
-    if (current.role !== "callee" || !current.calleePrint || current.code) return;
-    if ((await commitment(message.nonce, current.remotePrint)) !== current.commit) return hangUp("Rozmowa przerwana: ktoś mógł próbować ją podsłuchać.");
-    await showCode(current, { callerPrint: current.remotePrint, calleePrint: current.calleePrint, callerNonce: message.nonce, calleeNonce: current.nonce });
-  },
-
-  async ice(message, current) {
-    if (current.pc?.remoteDescription) await current.pc.addIceCandidate(message.candidate);
-    else if (current.candidates.length < 100) current.candidates.push(message.candidate);
-  },
-
-  bye(_message, current) {
-    finish(current.phase === "outgoing" ? "Połączenie odrzucone." : "Rozmowa zakończona.");
-  },
-};
-
-async function showCode(current, parts) {
-  const code = await safetyCode(parts);
-  if (current !== call) return;
-  current.code = code;
-  $("code").textContent = code;
-  $("code-line").hidden = false;
-  // Mikrofon podłączamy dopiero teraz: nikt nie może słuchać, zanim obie osoby zobaczą kod.
-  await current.voice.sender.replaceTrack(current.mic);
-  if (current !== call) return;
-  for (const data of current.inbox.splice(0)) onControl(data, current);
-  tellState();
-  onConnection(current);
-}
-
-function onConnection(current) {
-  const { timers, pc } = current;
-  if (pc.connectionState === "connected") {
-    if (!current.code) return;
-    clearTimeout(timers.connect);
-    clearTimeout(timers.restart);
-    clearTimeout(timers.lost);
-    timers.lost = null;
-    $("call-state").textContent = "Rozmowa trwa";
-    $("status").classList.add("connected");
-    if (!current.since) {
-      current.since = Date.now();
-      effect("join");
-      timers.clock = setInterval(() => tick(current), 1000);
-      timers.levels = setInterval(() => showSpeaking(current), 120);
-      navigator.wakeLock?.request("screen").then((lock) => (current === call ? (current.wakeLock = lock) : lock.release())).catch(() => {});
-    }
-  } else if (["disconnected", "failed"].includes(pc.connectionState) && current.since) {
-    $("call-state").textContent = "Słabe połączenie, wznawiam…";
-    $("status").classList.remove("connected");
-    timers.lost ??= setTimeout(() => hangUp("Połączenie zostało zerwane."), CONNECT_SECONDS * 1000);
-    if (current.role === "caller") {
-      clearTimeout(timers.restart);
-      timers.restart = setTimeout(() => current === call && sendOffer(current, { iceRestart: true }).catch(console.warn), 2000);
-    }
+// Doprowadza połączenia do stanu: jedno z każdym, kto jest w rozmowie, i żadnego z resztą.
+function matchLinks() {
+  for (const peer of everyone()) {
+    const wanted = me.voice && peer.voice ? linkKey(peer) : null;
+    if (peer.link && peer.link.key !== wanted) peer.link.close("left");
+    if (wanted && !peer.link && peers.has(peer.sid) && Date.now() >= peer.retryAt) openLink(peer, wanted);
   }
 }
 
-/* ---------- wiadomości w trakcie rozmowy ---------- */
-
-function tell(message) {
-  if (call?.code && call.control?.readyState === "open") call.control.send(JSON.stringify(message));
+function openLink(peer, key) {
+  if (voice.phase === "outgoing") {
+    clearTimeout(voice.timers.ring);
+    stopRinging();
+    voice.phase = "active";
+  }
+  const link = (peer.link = new Link(key, me.sid < peer.sid, {
+    send: (type, body) => send(type, { ...body, link: key, voice: me.voice }, peer.sid),
+    ready: () => attachTracks(link),
+    state: (state) => onLinkState(peer, link, state),
+    track: (index, track) => onTrack(peer, index, track),
+    control: (message) => onControl(message, peer, link),
+    file: (data) => onFileData(data, link, peer, chat),
+    closed: (reason) => onLinkClosed(peer, link, reason),
+  }));
+  for (const message of peer.early.splice(0)) if (message.link === key) link.receive(message);
+  refresh();
 }
 
-const tellState = () => tell({ type: "state", muted: me.muted, deaf: me.deaf, camera: me.camera, screen: me.screen, streamSound: me.streamSound });
+function onSignal(message, peer) {
+  if (peer.link?.key === message.link) return peer.link.receive(message);
+  // Oferta potrafi wyprzedzić powitanie, w którym ktoś ogłasza wejście do rozmowy.
+  if (peer.early.length < 100) peer.early.push(message);
+  if (message.type === "offer" && me.voice && typeof message.voice === "string" && [me.voice, message.voice].sort().join("|") === message.link) {
+    peer.voice = message.voice;
+    peer.retryAt = 0;
+    matchLinks();
+  }
+}
 
-function onControl(data, current) {
-  if (current !== call) return;
-  const message = JSON.parse(data);
-  if (message.type === "chat") chat.receive(message.data);
-  else if (message.type === "file") {
-    if (current.fileArrived?.id === message.id) current.fileArrived.resolve(message.ok === true);
+function onLinkClosed(peer, link, reason) {
+  if (peer.link !== link) return;
+  peer.link = null;
+  dropIncoming(link, chat);
+  peer.output.attach(null);
+  peer.tile.querySelector("video").srcObject = null;
+  if (reason === "me") return;
+  const problems = {
+    blocked: "Nie udało się połączyć. Sieć jednej z osób blokuje bezpośrednie rozmowy. Spróbujcie na innym Wi-Fi albo na internecie z telefonu.",
+    unconfirmed: "Rozmowa przerwana: nie udało się potwierdzić, że jest bezpieczna.",
+    tampered: "Rozmowa przerwana: ktoś mógł próbować ją podsłuchać.",
+    lost: "Połączenie zostało zerwane.",
+  };
+  if (reason === "left") peer.voice = null;
+  else peer.retryAt = Date.now() + RETRY_SECONDS * 1000;
+  if (!voice) return;
+  if (!linked().length) return leave(problems[reason] ?? "Rozmowa zakończona.");
+  if (link.since) effect("leave");
+  toast(problems[reason] ? `${peer.name}: ${problems[reason]}` : `${peer.name} wychodzi z rozmowy.`);
+  if (link.wantsScreen) shareAgain();
+  chooseStream();
+  refresh();
+}
+
+// Wywoływane, gdy kod bezpieczeństwa jest gotowy. Wcześniej nie wysyłamy żadnego dźwięku ani obrazu.
+async function attachTracks(link) {
+  refresh();
+  await link.voice.sender.replaceTrack(voice?.mic ?? null);
+  if (voice?.camera) await sendCamera(link);
+}
+
+function onLinkState(peer, link, state) {
+  if (!voice) return;
+  if (state === "open") tellState(link);
+  if (state === "connected" && !link.greeted) {
+    link.greeted = true;
+    effect("join");
+    if (!voice.since) startClocks(voice);
+    else toast(`${peer.name} dołącza do rozmowy.`);
+  }
+  refresh();
+}
+
+function startClocks(current) {
+  current.since = Date.now();
+  current.timers.clock = setInterval(() => tick(current), 1000);
+  current.timers.levels = setInterval(() => showSpeaking(current), 120);
+  navigator.wakeLock?.request("screen").then((lock) => (current === voice ? (current.wakeLock = lock) : lock.release())).catch(() => {});
+}
+
+function onTrack(peer, index, track) {
+  if (index === 0) peer.output.attach(track);
+  else if (index === 3) peer.tile.querySelector("video").srcObject = new MediaStream([track]);
+  else if (voice?.watching === peer.sid) showStream(peer);
+}
+
+const tellState = (link) => link.tell({ type: "state", muted: me.muted, deaf: me.deaf, camera: me.camera, screen: me.screen, streamSound: me.streamSound });
+const tellEveryone = () => links().forEach(tellState);
+
+function onControl(message, peer, link) {
+  if (message.type === "chat") chat.receive(message.data, peer);
+  else if (message.type === "file") fileConfirmed(link, message);
+  else if (message.type === "watch") {
+    link.wantsScreen = message.on === true;
+    if (voice?.screen) shareAgain();
   } else if (message.type === "state") {
-    const started = message.screen === true && !current.remote.screen;
-    current.remote = Object.fromEntries(["muted", "deaf", "camera", "screen", "streamSound"].map((key) => [key, message[key] === true]));
+    const started = message.screen === true && !link.remote.screen;
+    link.remote = Object.fromEntries(["muted", "deaf", "camera", "screen", "streamSound"].map((key) => [key, message[key] === true]));
     if (started) effect("stream");
+    chooseStream();
     refresh();
-  } else if (message.type === "sound" && Object.hasOwn(SOUNDBOARD, message.name) && !me.deaf && Date.now() - (current.lastSound ?? 0) > 250) {
-    current.lastSound = Date.now();
-    SOUNDBOARD[message.name].play();
-  }
+  } else soundboard.receive(link, message);
 }
 
-/* ---------- pliki ---------- */
+/* ---------- oglądanie streama ---------- */
 
-function filesReady() {
-  // Stan od drugiej osoby dowodzi, że ma już kod i przyjmie plik.
-  if (call?.code && call.remote.muted !== undefined && call.files.readyState === "open") return true;
-  toast("Pliki idą bezpośrednio do znajomego, więc wyślesz je w trakcie rozmowy. Zadzwoń i kliknij Wyślij jeszcze raz.");
-  return false;
+// Naraz oglądamy jeden stream. Dzięki temu streamujący wysyła obraz tylko tym, którzy go chcą.
+function chooseStream() {
+  if (!voice) return;
+  if (peers.get(voice.watching)?.link?.remote.screen) return;
+  watch(linked().find(({ link }) => link.remote.screen)?.sid ?? null);
 }
 
-function sendFiles(files) {
-  const current = call;
-  for (const file of files) {
-    const id = randomId();
-    chat.addFile({ id, mine: true, name: file.name, size: file.size, type: file.type, done: 0 });
-    current.fileQueue = current.fileQueue.then(() => sendFile(current, file, id)).catch(() => {
-      chat.updateFile(id, { failed: true });
-      if (current.files.readyState === "open") current.files.send(JSON.stringify({ id, failed: true }));
-    });
+function watch(sid) {
+  if (!voice || voice.watching === sid) return;
+  peers.get(voice.watching)?.link?.tell({ type: "watch", on: false });
+  voice.watching = sid;
+  $("screen-info").textContent = "";
+  const peer = peers.get(sid);
+  if (peer) {
+    showStream(peer);
+    peer.link.tell({ type: "watch", on: true });
+  } else {
+    $("remote-screen").srcObject = null;
+    streamOutput.attach(null);
   }
+  refresh();
 }
 
-async function sendFile(current, file, id) {
-  const channel = current.files;
-  const arrived = new Promise((resolve) => (current.fileArrived = { id, resolve }));
-  channel.send(JSON.stringify({ id, name: file.name.slice(0, 200), size: file.size, type: file.type }));
-  for (let done = 0; done < file.size; done += CHUNK) {
-    if (channel.bufferedAmount > 4_000_000) {
-      await Promise.race([new Promise((resolve) => channel.addEventListener("bufferedamountlow", resolve, { once: true })), current.ended]);
-    }
-    const part = await file.slice(done, done + CHUNK).arrayBuffer();
-    if (current !== call) throw new Error("Koniec rozmowy");
-    channel.send(part);
-    chat.updateFile(id, { done: Math.min(done + CHUNK, file.size) });
-  }
-  // Wysłany jest dopiero wtedy, gdy druga osoba potwierdzi, że ma całość.
-  if (!(await Promise.race([arrived, current.ended]))) throw new Error("Plik nie doszedł");
-  chat.updateFile(id, { url: URL.createObjectURL(file) });
-}
-
-function onFileData(data, current) {
-  if (typeof data === "string") {
-    const { id, name, size, type, failed } = JSON.parse(data);
-    if (typeof id !== "string" || id.length > 40) return;
-    if (current.incoming) chat.updateFile(current.incoming.id, { failed: true });
-    current.incoming = null;
-    if (failed) return;
-    if (!(size > 0 && size <= MAX_FILE && received + size <= MAX_RECEIVED)) return tell({ type: "file", id, ok: false });
-    received += size;
-    current.incoming = { id, size, type: String(type).slice(0, 100), parts: [], done: 0 };
-    chat.addFile({ id, mine: false, name: String(name).slice(0, 200), size, type: current.incoming.type, done: 0 });
-    return;
-  }
-  const file = current.incoming;
-  if (!file || !data.byteLength) return;
-  file.parts.push(data);
-  file.done += data.byteLength;
-  if (file.done < file.size) return chat.updateFile(file.id, { done: file.done });
-  current.incoming = null;
-  tell({ type: "file", id: file.id, ok: file.done === file.size });
-  if (file.done > file.size) return chat.updateFile(file.id, { failed: true });
-  // Typ podany przez drugą stronę nadajemy tylko temu, co umiemy bezpiecznie pokazać. Reszta to zwykłe pobieranie.
-  const type = previewKind(file.type) ? file.type : "application/octet-stream";
-  chat.updateFile(file.id, { url: URL.createObjectURL(new Blob(file.parts, { type })) });
+function showStream({ link }) {
+  const [, picture, sound] = link.tracks;
+  $("remote-screen").srcObject = picture ? new MediaStream([picture]) : null;
+  streamOutput.attach(sound ?? null);
 }
 
 /* ---------- głośność ---------- */
 
 // Do 100% gra zwykły element audio, bo wtedy najlepiej działa usuwanie echa. Powyżej 100% wzmacnia Web Audio.
 class Output {
-  constructor(element, setting, slider) {
-    Object.assign(this, { element, setting, slider });
-    slider.addEventListener("input", () => {
-      save({ [setting]: Number(slider.value) });
-      this.apply();
-    });
-    slider.value = settings[setting];
-    this.apply();
+  constructor(element, percent) {
+    Object.assign(this, { element, percent });
+    element.autoplay = true;
+    element.setSinkId?.(settings.speakerId).catch(() => {});
   }
 
   attach(track) {
@@ -667,8 +701,7 @@ class Output {
   }
 
   apply() {
-    const percent = settings[this.setting];
-    this.slider.closest("label").querySelector("output").textContent = `${percent}%`;
+    const percent = this.percent();
     const boosted = percent > 100 && this.element.srcObject;
     if (boosted && !this.source) {
       this.source = context.createMediaStreamSource(this.element.srcObject);
@@ -681,13 +714,11 @@ class Output {
   }
 }
 
-const outputs = {
-  voice: new Output($("remote-voice"), "voiceVolume", $("voice-volume")),
-  stream: new Output($("remote-screen-sound"), "streamVolume", $("stream-volume")),
-};
+const streamOutput = new Output($("remote-screen-sound"), () => settings.streamVolume);
+const outputs = () => [streamOutput, ...everyone().map(({ output }) => output)];
 
 function useSpeaker() {
-  for (const target of [$("remote-voice"), $("remote-screen-sound"), context]) target.setSinkId?.(settings.speakerId).catch(() => {});
+  for (const target of [...outputs().map(({ element }) => element), context]) target.setSinkId?.(settings.speakerId).catch(() => {});
 }
 
 /* ---------- mikrofon i mówienie ---------- */
@@ -695,7 +726,7 @@ function useSpeaker() {
 let talking = false;
 
 function updateMicrophone() {
-  if (call?.mic) call.mic.enabled = !me.muted && !me.deaf && (!settings.pushToTalk || talking);
+  if (voice?.mic) voice.mic.enabled = !me.muted && !me.deaf && (!settings.pushToTalk || talking);
 }
 
 function createMeter(track) {
@@ -727,21 +758,20 @@ function toggleDeaf() {
 
 function stateChanged() {
   updateMicrophone();
-  for (const output of Object.values(outputs)) output.apply();
-  tellState();
+  for (const output of outputs()) output.apply();
+  tellEveryone();
   refresh();
 }
 
 function showSpeaking(current) {
-  const theirs = current.voice.receiver.getSynchronizationSources?.()[0]?.audioLevel ?? 0;
-  const mine = current.mic.enabled ? current.meter.read() : 0;
-  for (const [who, level] of [["peer", theirs], ["me", mine]]) {
-    // Krótkie przerwy między słowami nie gaszą ramki.
-    if (level > 0.012) current[`${who}Spoke`] = Date.now();
-    const speaking = Date.now() - (current[`${who}Spoke`] ?? 0) < 300;
-    $(`tile-${who}`).classList.toggle("speaking", speaking);
-    $(`member-${who}`).classList.toggle("speaking", speaking);
-  }
+  // Krótkie przerwy między słowami nie gaszą ramki.
+  const mark = (owner, level, ...nodes) => {
+    if (level > 0.012) owner.spoke = Date.now();
+    const speaking = Date.now() - (owner.spoke ?? 0) < 300;
+    for (const node of nodes) node.classList.toggle("speaking", speaking);
+  };
+  mark(current, current.mic?.enabled ? current.meter.read() : 0, $("tile-me"), $("member-me"));
+  for (const peer of linked()) mark(peer.link, peer.link.voice?.receiver.getSynchronizationSources?.()[0]?.audioLevel ?? 0, peer.tile, peer.member);
 }
 
 /* ---------- statystyki ---------- */
@@ -749,25 +779,31 @@ function showSpeaking(current) {
 async function tick(current) {
   const seconds = Math.floor((Date.now() - current.since) / 1000);
   $("timer").textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  const stats = [...(await current.pc.getStats()).values()];
-  if (current !== call) return;
-  const path = stats.find((entry) => entry.type === "candidate-pair" && entry.nominated && entry.currentRoundTripTime !== undefined);
-  $("ping").textContent = path ? `${Math.round(path.currentRoundTripTime * 1000)} ms` : "";
-  $("screen-info").textContent = current.remote.screen ? describe(current, stats, "inbound-rtp") : "";
-  $("share-info").textContent = me.screen ? describe(current, stats, "outbound-rtp") : "";
-  if (me.screen) guardMotion(current, stats);
+  const all = (await Promise.all(linked().filter(({ link }) => link.connected).map(async (peer) => ({ peer, link: peer.link, stats: [...(await peer.link.pc.getStats()).values()] })))).filter(({ link }) => !link.closed);
+  if (current !== voice) return;
+  const delays = all.map(({ stats }) => stats.find((entry) => entry.type === "candidate-pair" && entry.nominated && entry.currentRoundTripTime !== undefined)?.currentRoundTripTime).filter((delay) => delay !== undefined);
+  $("ping").textContent = delays.length ? `${Math.round(Math.max(...delays) * 1000)} ms` : "";
+  const watched = all.find(({ peer }) => peer.sid === current.watching);
+  $("screen-info").textContent = watched ? describe(watched.link, watched.stats, "inbound-rtp") : "";
+  if (!me.screen) return;
+  const viewers = all.filter(({ link }) => link.wantsScreen);
+  $("share-info").textContent = viewers.length ? `${describe(viewers[0].link, viewers[0].stats, "outbound-rtp")}${viewers.length > 1 ? `, ${viewers.length} ${plural(viewers.length, "widz", "widzów", "widzów")}` : ""}` : "Nikt jeszcze nie ogląda";
+  guardMotion(current, viewers);
 }
 
-// Płynność jest ważniejsza niż liczba pikseli: gdy komputer albo łącze gubi klatki przez trzy sekundy, obraz się zmniejsza.
+// Płynność jest ważniejsza niż liczba pikseli: gdy komputer gubi klatki przez trzy sekundy, obraz się zmniejsza.
 // Porównujemy z tym, co daje ekran, bo nieruchomy ekran sam przysyła mało klatek.
-function guardMotion(current, stats) {
-  const video = stats.find((entry) => entry.type === "outbound-rtp" && entry.mid === current.screenVideo.mid);
-  const source = stats.find((entry) => entry.id === video?.mediaSourceId);
-  if (settings.priority !== "motion" || !source?.framesPerSecond) return;
-  const slow = (video.framesPerSecond ?? 0) < Math.min(settings.fps, source.framesPerSecond) * 0.8;
-  current.slow = slow ? current.slow + 1 : Math.min(current.slow, 0);
-  // Mniejszą z liczb bierzemy, bo przeglądarka mogła już sama zmniejszyć obraz.
-  const smaller = [1440, 1080, 720].find((height) => height < Math.min(current.height, video.frameHeight ?? Infinity));
+function guardMotion(current, viewers) {
+  if (settings.priority !== "motion") return;
+  const videos = viewers.map(({ link, stats }) => {
+    const video = stats.find((entry) => entry.type === "outbound-rtp" && entry.mid === link.screenVideo.mid);
+    const source = stats.find((entry) => entry.id === video?.mediaSourceId);
+    return source?.framesPerSecond ? { height: video.frameHeight ?? Infinity, slow: (video.framesPerSecond ?? 0) < Math.min(settings.fps, source.framesPerSecond) * 0.8 } : null;
+  }).filter(Boolean);
+  const slow = videos.filter((video) => video.slow);
+  // Jedna osoba na słabym łączu dostaje mniejszy obraz sama z siebie. Dla wszystkich zmniejszamy, gdy tnie się u połowy.
+  current.slow = videos.length && slow.length * 2 >= videos.length ? current.slow + 1 : Math.min(current.slow, 0);
+  const smaller = [1440, 1080, 720].find((height) => height < Math.min(current.height, ...slow.map(({ height }) => height)));
   if (current.slow < 3 || !smaller) return;
   limitStream(current, smaller);
   toast(`Zmniejszam obraz do ${smaller}p, żeby stream był płynny.`);
@@ -778,16 +814,15 @@ async function limitStream(current, height) {
   current.height = height;
   current.slow = -5;
   await current.screen.getVideoTracks()[0].applyConstraints(streamSize(height)).catch(console.warn);
-  if (current === call && current.screen) await tuneStream(current);
+  if (current === voice && current.screen) await tuneStream(current);
 }
 
-function describe(current, stats, type) {
-  const { mid } = current.screenVideo;
-  const video = stats.find((entry) => entry.type === type && entry.mid === mid && entry.frameWidth);
+function describe(link, stats, type) {
+  const video = stats.find((entry) => entry.type === type && entry.mid === link.screenVideo.mid && entry.frameWidth);
   if (!video) return "Uruchamiam obraz…";
   const bytes = video.bytesReceived ?? video.bytesSent;
-  const last = (current.traffic ??= {})[type];
-  current.traffic[type] = { id: video.id, bytes, time: video.timestamp };
+  const last = (link.traffic ??= {})[type];
+  link.traffic[type] = { id: video.id, bytes, time: video.timestamp };
   const megabits = last?.id === video.id ? ((bytes - last.bytes) * 8) / (video.timestamp - last.time) / 1000 : 0;
   return `${video.frameWidth}×${video.frameHeight}, ${Math.round(video.framesPerSecond ?? 0)} kl./s, ${megabits.toFixed(1)} Mb/s`;
 }
@@ -804,20 +839,21 @@ const streamSize = (height) => ({
 });
 
 function openShareDialog() {
-  if (!call?.code) return;
+  if (!links().some((link) => link.code)) return;
   for (const name of ["fps", "resolution", "priority"]) document.querySelector(`[name="${name}"][value="${settings[name]}"]`).checked = true;
   $("share-start").hidden = me.screen;
   $("share-stop").hidden = !me.screen;
   $("sound-hint").textContent = canShareSystemSound
     ? "Dźwięk: w oknie wyboru zaznacz „Udostępnij też dźwięk”."
     : "Dźwięk: ta przeglądarka przekaże go tylko z karty. W oknie wyboru wybierz kartę i zaznacz udostępnianie dźwięku.";
+  $("crowd-hint").hidden = links().length < 3;
   $("share-dialog").showModal();
 }
 
 async function startScreen() {
-  const current = call;
+  const current = voice;
   $("share-dialog").close();
-  if (!current?.code || current.screen) return;
+  if (!current || current.screen) return;
   let stream;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
@@ -832,7 +868,7 @@ async function startScreen() {
     if (error.name !== "NotAllowedError") toast("Nie udało się udostępnić ekranu.");
     return;
   }
-  if (current !== call || current.screen) return stream.getTracks().forEach((track) => track.stop());
+  if (current !== voice || current.screen) return stream.getTracks().forEach((track) => track.stop());
   current.screen = stream;
   current.height = Number(settings.resolution);
   current.slow = -3;
@@ -842,53 +878,76 @@ async function startScreen() {
   if (sound) sound.contentHint = "music";
   me.screen = true;
   me.streamSound = Boolean(sound);
-  await tuneStream(current);
-  await Promise.all([current.screenVideo.sender.replaceTrack(video), current.screenSound.sender.replaceTrack(sound ?? null)]);
-  if (current.screen !== stream) return;
-  tellState();
+  for (const link of links()) link.wantsScreen = false; // każdy sam poprosi o obraz
+  tellEveryone();
   refresh();
   if (!sound) toast("Stream idzie bez dźwięku. Żeby był dźwięk, zacznij jeszcze raz i zaznacz go w oknie wyboru.");
+}
+
+// Wysyła obraz tym, którzy oglądają, i przestaje wysyłać pozostałym.
+async function shareAgain() {
+  const current = voice;
+  const [video] = current?.screen?.getVideoTracks() ?? [];
+  const [sound] = current?.screen?.getAudioTracks() ?? [];
+  if (video) await tuneStream(current);
+  for (const link of links()) {
+    if (!link.code || link.closed || current !== voice) continue;
+    const wanted = link.wantsScreen && current.screen;
+    link.screenVideo.sender.replaceTrack(wanted ? video : null).catch(() => {});
+    link.screenSound.sender.replaceTrack((wanted && sound) || null).catch(() => {});
+  }
 }
 
 async function tuneStream(current) {
   const [video] = current.screen.getVideoTracks();
   const motion = settings.priority === "motion";
   video.contentHint = motion ? "motion" : "detail";
-  const { sender } = current.screenVideo;
-  const parameters = sender.getParameters();
-  parameters.degradationPreference = motion ? "maintain-framerate" : "maintain-resolution";
-  for (const encoding of parameters.encodings) {
-    encoding.maxBitrate = STREAM_MEGABITS[current.height][settings.fps > 30 ? 1 : 0] * 1_000_000;
-    encoding.maxFramerate = Number(settings.fps);
-    encoding.priority = "high";
-  }
-  await sender.setParameters(parameters).catch(console.warn);
+  const viewers = links().filter((link) => link.code && link.wantsScreen);
+  // Każdy widz dostaje osobną kopię. Od trzeciego dzielimy łącze, żeby starczyło też na głos.
+  const share = Math.min(1, 2 / Math.max(1, viewers.length));
+  await Promise.all(viewers.map((link) => tune(link.screenVideo.sender, {
+    degradationPreference: motion ? "maintain-framerate" : "maintain-resolution",
+    maxBitrate: Math.round(STREAM_MEGABITS[current.height][settings.fps > 30 ? 1 : 0] * share * 1_000_000),
+    maxFramerate: Number(settings.fps),
+    priority: "high",
+  })));
+}
+
+// Zmiany jednego toru muszą iść po kolei: druga w trakcie pierwszej kończy się błędem.
+const tuning = new WeakMap();
+function tune(sender, { degradationPreference, ...encoding }) {
+  const next = (tuning.get(sender) ?? Promise.resolve()).then(() => {
+    const parameters = sender.getParameters();
+    parameters.degradationPreference = degradationPreference;
+    for (const one of parameters.encodings) Object.assign(one, encoding);
+    return sender.setParameters(parameters);
+  }).catch((error) => sender.transport?.state !== "closed" && console.warn(error));
+  tuning.set(sender, next);
+  return next;
 }
 
 async function changeStream({ target }) {
   save({ [target.name]: target.value });
-  if (!call?.screen) return;
-  await limitStream(call, Number(settings.resolution));
+  if (voice?.screen) await limitStream(voice, Number(settings.resolution));
 }
 
 function stopScreen() {
-  const current = call;
   $("share-dialog").close();
-  if (!current?.screen) return;
-  current.screen.getTracks().forEach((track) => track.stop());
-  current.screen = null;
+  if (!voice?.screen) return;
+  voice.screen.getTracks().forEach((track) => track.stop());
+  voice.screen = null;
   Object.assign(me, { screen: false, streamSound: false });
-  current.screenVideo.sender.replaceTrack(null).catch(() => {});
-  current.screenSound.sender.replaceTrack(null).catch(() => {});
-  tellState();
+  $("share-info").textContent = "";
+  shareAgain();
+  tellEveryone();
   refresh();
 }
 
 /* ---------- kamera ---------- */
 
 async function toggleCamera() {
-  const current = call;
-  if (!current?.code || current.cameraBusy) return;
+  const current = voice;
+  if (!current?.since || current.cameraBusy) return;
   current.cameraBusy = true;
   try {
     if (current.camera) stopCamera(current);
@@ -902,24 +961,29 @@ async function toggleCamera() {
 async function startCamera(current) {
   const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...deviceId(settings.cameraId) } });
   const [track] = stream.getVideoTracks();
-  if (current !== call) return track.stop();
+  if (current !== voice) return track.stop();
   current.camera?.stop();
   current.camera = track;
-  track.onended = () => current === call && current.camera === track && stopCamera(current);
+  track.onended = () => current === voice && current.camera === track && stopCamera(current);
   $("local-camera").srcObject = stream;
-  await current.cameraVideo.sender.replaceTrack(track);
   me.camera = true;
-  tellState();
+  await Promise.all(links().filter((link) => link.code).map(sendCamera));
+  tellEveryone();
   refresh();
+}
+
+async function sendCamera(link) {
+  await tune(link.cameraVideo.sender, { degradationPreference: "balanced", maxBitrate: links().length > 3 ? 700_000 : 2_500_000 });
+  if (!link.closed) await link.cameraVideo.sender.replaceTrack(voice?.camera ?? null);
 }
 
 function stopCamera(current) {
   current.camera.stop();
   current.camera = null;
-  current.cameraVideo.sender.replaceTrack(null).catch(() => {});
+  for (const link of links()) link.cameraVideo?.sender.replaceTrack(null).catch(() => {});
   $("local-camera").srcObject = null;
   me.camera = false;
-  tellState();
+  tellEveryone();
   refresh();
 }
 
@@ -1003,7 +1067,7 @@ async function ownAvatar({ target }) {
 }
 
 function profileChanged() {
-  if (peer) hello(peer.sid);
+  if (room) hello();
   refresh();
   chat.render();
 }
@@ -1019,12 +1083,12 @@ async function changeSetting({ target }) {
   save({ [key]: target.type === "checkbox" ? target.checked : target.value });
   if (key === "speakerId") useSpeaker();
   if (key === "pushToTalk") { showTalkKey(); updateMicrophone(); }
-  const current = call;
+  const current = voice;
   if (["micId", "echo", "noise", "gain"].includes(key)) {
     if (micTest) { stopMicTest(); await startMicTest(); }
     if (current?.mic) {
       try {
-        if ((await attachMicrophone(current)) && current.code) await current.voice.sender.replaceTrack(current.mic);
+        if (await attachMicrophone(current)) await Promise.all(links().filter((link) => link.code).map((link) => link.voice.sender.replaceTrack(current.mic)));
       } catch (error) { toast(error.message); }
     }
   }
@@ -1066,12 +1130,12 @@ function onKey(event) {
     return showTalkKey();
   }
   if (document.querySelector("dialog[open]") || event.target.closest("input:not([type=range]), textarea, select")) return;
-  if (settings.pushToTalk && event.code === settings.talkKey && call) {
+  if (settings.pushToTalk && event.code === settings.talkKey && voice) {
     event.preventDefault();
     if (!talking) { talking = true; updateMicrophone(); }
     return;
   }
-  if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || call?.phase !== "active") return;
+  if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || voice?.phase !== "active") return;
   ({ KeyM: toggleMute, KeyD: toggleDeaf, KeyV: toggleCamera })[event.code]?.();
 }
 
@@ -1124,18 +1188,8 @@ function start() {
   }
   if (!document.pictureInPictureEnabled) $("pip").hidden = true;
 
-  $("soundboard").append(...Object.entries(SOUNDBOARD).map(([name, { icon: symbol, label, play }]) => {
-    const node = document.createElement("button");
-    const picture = document.createElement("span");
-    picture.textContent = symbol;
-    node.type = "button";
-    node.append(picture, label);
-    node.addEventListener("click", () => { play(); tell({ type: "sound", name }); });
-    return node;
-  }));
-
   const clicks = {
-    call: startCall, cancel: () => hangUp(), decline: () => hangUp(), accept, hangup: () => hangUp(),
+    call: enterVoice, cancel: () => leave(), accept: enterVoice, decline, hangup: () => leave(),
     mute: toggleMute, deafen: toggleDeaf, camera: toggleCamera,
     share: openShareDialog, "share-options": openShareDialog, "share-start": startScreen, "share-stop": stopScreen, "share-close": () => $("share-dialog").close(),
     fullscreen: () => (document.fullscreenElement ? document.exitFullscreen() : $("tile-screen").requestFullscreen?.()),
@@ -1152,6 +1206,11 @@ function start() {
   $("own-avatar").addEventListener("click", () => $("avatar-file").click());
   $("avatar-file").addEventListener("change", ownAvatar);
   $("settings").addEventListener("close", () => { stopMicTest(); choosingKey = false; });
+  $("stream-volume").append(volumeControl("Głośność streama", {
+    get: () => settings.streamVolume,
+    set: (percent) => { save({ streamVolume: percent }); streamOutput.apply(); },
+  }));
+  new ResizeObserver(arrange).observe($("stage"));
   $("remote-screen").addEventListener("dblclick", clicks.fullscreen);
   addEventListener("keydown", onKey);
   addEventListener("keyup", (event) => event.code === settings.talkKey && stopTalking());

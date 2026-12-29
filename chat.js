@@ -55,7 +55,8 @@ function format(text) {
 
 export const fileSize = (bytes) => (bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`);
 
-export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo, maxFile, toast }) {
+// people() -> obecne osoby, deliver(dane, osoba), findPerson(numer) -> obecna osoba albo undefined
+export function createChat({ people, findPerson, deliver, filesReady, onFiles, onIncoming, maxFile, toast }) {
   const $ = (id) => document.getElementById(id);
   let room;
   let messages = [];
@@ -63,7 +64,7 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
   let editing = null;
   let reactingTo = null;
   let typingSent = 0;
-  let typingTimer;
+  const typing = new Map(); // numer osoby -> { name, timer }
 
   /* ---------- zapis zaszyfrowany kluczem z linku ---------- */
 
@@ -92,11 +93,16 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
   // Zwalnia pamięć zajętą przez pliki usuwanych wiadomości.
   const release = (removed) => removed.forEach(({ file }) => file?.url && URL.revokeObjectURL(file.url));
 
+  // Historia zapisana, gdy kanał był dla dwóch osób.
+  function upgrade({ sent, myReactions, theirReactions, reactionsPending, theirReactRev, ...message }) {
+    return { got: [], author: null, reactions: myReactions?.length ? { [settings.person]: myReactions } : {}, ...message };
+  }
+
   async function open(openedRoom) {
     room = openedRoom;
     try {
       const stored = localStorage.getItem(`czat:${room.id}`);
-      if (stored) messages = [...(await room.unseal(stored)), ...messages];
+      if (stored) messages = [...(await room.unseal(stored)).map(upgrade), ...messages];
     } catch { /* uszkodzony zapis pomijamy */ }
     render();
   }
@@ -105,55 +111,66 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
 
   const find = (id) => messages.find((message) => message.id === id);
 
-  function push(message) {
-    message.sent = false;
+  // Każda osoba potwierdza osobno. Kto dołączy później, dostanie też wcześniejsze wiadomości od obecnych autorów.
+  function push(message, to = people()) {
     const { id, rev, text, time, reply, edited, deleted } = message;
-    deliver({ op: "message", id, rev, text, time, reply, edited, deleted });
+    for (const person of to) deliver({ op: "message", id, rev, text, time, reply, edited, deleted }, person);
   }
 
-  const pushReactions = (message) => deliver({ op: "react", id: message.id, rev: message.reactRev, emoji: message.myReactions });
+  function pushReactions(message, to = people()) {
+    for (const person of to) deliver({ op: "react", id: message.id, rev: message.reactRev, emoji: message.reactions[settings.person] }, person);
+  }
 
-  // Powtarzamy to, czego druga osoba jeszcze nie potwierdziła. Kopie odrzuci po numerze i wersji.
+  // Powtarzamy to, czego ktoś jeszcze nie potwierdził. Kopie odrzuci po numerze i wersji.
   function resend() {
-    const waiting = messages.filter((message) => (message.mine && !message.sent && !message.file) || message.reactionsPending);
-    for (const message of waiting.slice(0, 30)) {
-      if (message.mine && !message.sent && !message.file) push(message);
-      if (message.reactionsPending) pushReactions(message);
+    const recent = messages.slice(-100);
+    for (const person of people()) {
+      const lacks = (list) => !list.includes(person.person);
+      recent.filter((message) => message.mine && !message.file && lacks(message.got)).slice(0, 30).forEach((message) => push(message, [person]));
+      recent.filter((message) => message.reactGot && lacks(message.reactGot)).slice(0, 30).forEach((message) => pushReactions(message, [person]));
     }
   }
 
-  function receive(data) {
-    if (data.op === "typing") return showTyping();
+  const signature = ({ person, name, color, avatar }) => ({ person, name, color, avatar });
+
+  // Wstawia według godziny, bo spóźnione wiadomości dochodzą po nowszych.
+  function insert(message) {
+    const after = messages.findLastIndex((one) => one.time <= message.time);
+    messages.splice(after + 1, 0, message);
+  }
+
+  function receive(data, from) {
+    if (data.op === "typing") return showTyping(from);
     if (typeof data.id !== "string" || data.id.length > 40) return;
     const known = find(data.id);
     if (data.op === "ack") {
-      if (data.reactions) {
-        if (!known?.reactionsPending || data.rev !== known.reactRev) return;
-        known.reactionsPending = false;
-      } else {
-        if (!known?.mine || known.sent || data.rev !== known.rev) return;
-        known.sent = true;
-      }
+      const [list, rev] = data.reactions ? [known?.reactGot, known?.reactRev] : [known?.mine && known.got, known?.rev];
+      if (!list || data.rev !== rev || list.includes(from.person)) return;
+      list.push(from.person);
       return void changed();
     }
     if (data.op === "react") {
       if (!Array.isArray(data.emoji) || !Number.isInteger(data.rev)) return;
-      const confirm = () => deliver({ op: "ack", id: data.id, rev: data.rev, reactions: true });
-      if (!known || data.rev <= (known.theirReactRev ?? 0)) return void saving.then(confirm);
-      known.theirReactRev = data.rev;
-      known.theirReactions = data.emoji.filter((emoji) => EMOJI.includes(emoji)).slice(0, 10);
+      const confirm = () => deliver({ op: "ack", id: data.id, rev: data.rev, reactions: true }, from);
+      if (!known || data.rev <= (known.reactRevs?.[from.person] ?? 0)) return void saving.then(confirm);
+      known.reactRevs = { ...known.reactRevs, [from.person]: data.rev };
+      known.reactions = { ...known.reactions, [from.person]: data.emoji.filter((emoji) => EMOJI.includes(emoji)).slice(0, 10) };
       return void changed().then(confirm);
     }
     if (data.op !== "message" || typeof data.text !== "string" || known?.mine || !Number.isInteger(data.rev)) return;
+    // Cudzej wiadomości nie można zmienić: poprawki przyjmujemy tylko od autora.
+    if (known?.author && known.author.person !== from.person) return;
     // Potwierdzamy dopiero po zapisaniu, żeby zamknięcie karty nie zgubiło wiadomości uznanej za dostarczoną.
-    const confirm = () => deliver({ op: "ack", id: data.id, rev: data.rev });
+    const confirm = () => deliver({ op: "ack", id: data.id, rev: data.rev }, from);
     if (known && known.rev >= data.rev) return void saving.then(confirm);
-    const fresh = { rev: data.rev, text: data.text.slice(0, MAX_TEXT), edited: data.edited === true, deleted: data.deleted === true };
+    const fresh = { rev: data.rev, text: data.text.slice(0, MAX_TEXT), edited: data.edited === true, deleted: data.deleted === true, author: signature(from) };
     if (known) Object.assign(known, fresh);
     else {
-      messages.push({ id: data.id, mine: false, time: Date.now(), reply: typeof data.reply === "string" && data.reply.length <= 40 ? data.reply : null, myReactions: [], theirReactions: [], ...fresh });
-      hideTyping();
-      onIncoming();
+      // Zegary komputerów trochę się różnią, więc świeża wiadomość dostaje naszą godzinę.
+      const late = Number.isFinite(data.time) && Date.now() - data.time > 60_000;
+      insert({ id: data.id, mine: false, got: [], time: late ? data.time : Date.now(), reply: typeof data.reply === "string" && data.reply.length <= 40 ? data.reply : null, reactions: {}, ...fresh });
+      hideTyping(from.person);
+      if (!late) onIncoming();
     }
     changed().then(confirm);
   }
@@ -164,7 +181,7 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
     if (editing) {
       const message = find(editing);
       if (message && text && text !== message.text) {
-        Object.assign(message, { text, edited: true, rev: message.rev + 1 });
+        Object.assign(message, { text, edited: true, rev: message.rev + 1, got: [] });
         push(message);
       }
     } else if (text || files.length) {
@@ -179,29 +196,30 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
   }
 
   function say(text) {
-    const message = { id: randomId(), mine: true, rev: 1, text, time: Date.now(), reply: replyTo, myReactions: [], theirReactions: [] };
+    const message = { id: randomId(), mine: true, rev: 1, text, time: Date.now(), reply: replyTo, got: [], reactions: {} };
     messages.push(message);
     push(message);
   }
 
   function remove(message) {
-    Object.assign(message, { text: "", deleted: true, rev: message.rev + 1 });
+    Object.assign(message, { text: "", deleted: true, rev: message.rev + 1, got: [] });
     push(message);
     changed();
   }
 
   function react(message, emoji) {
-    message.myReactions = message.myReactions.includes(emoji) ? message.myReactions.filter((one) => one !== emoji) : [...message.myReactions, emoji].slice(-10);
+    const mine = message.reactions[settings.person] ?? [];
+    message.reactions = { ...message.reactions, [settings.person]: mine.includes(emoji) ? mine.filter((one) => one !== emoji) : [...mine, emoji].slice(-10) };
     message.reactRev = (message.reactRev ?? 0) + 1;
-    message.reactionsPending = true;
+    message.reactGot = [];
     pushReactions(message);
     changed();
   }
 
   /* ---------- pliki ---------- */
 
-  function addFile(file) {
-    messages.push({ id: file.id, mine: file.mine, rev: 1, text: "", time: Date.now(), reply: null, myReactions: [], theirReactions: [], sent: true, file });
+  function addFile(file, author) {
+    messages.push({ id: file.id, mine: file.mine, rev: 1, text: "", time: Date.now(), reply: null, got: [], reactions: {}, author: author && signature(author), file });
     if (!file.mine) onIncoming();
     changed();
   }
@@ -239,7 +257,9 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
       const bar = element("progress");
       bar.value = file.done / file.size;
       about.append(bar);
-    } else if (!file.url) about.append(element("small", "", "Plik był dostępny tylko w trakcie tamtej rozmowy"));
+    }
+    if (file.failed || (!file.url && file.done !== undefined)) return box;
+    if (!file.url) about.append(element("small", "", "Plik był dostępny tylko w trakcie tamtej rozmowy"));
     else if (kind === "image") {
       const image = element("img");
       image.src = file.url;
@@ -307,6 +327,9 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
   const stick = () => atBottom && ($("messages").scrollTop = $("messages").scrollHeight);
   let rows = new Map(); // gotowe wiersze: bez zmian zostają na miejscu, żeby nowa wiadomość nie przerywała filmu
 
+  // Obecną osobę pokazujemy taką, jaka jest teraz, a nieobecną tak, jak wyglądała przy pisaniu.
+  const authorOf = (message) => (message.mine ? settings : findPerson(message.author?.person) ?? message.author ?? { name: "Znajomy", color: 0, avatar: 0 });
+
   function draw() {
     frame = 0;
     const list = $("messages");
@@ -318,7 +341,7 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
         day = date.toDateString();
         next.set(day, rows.get(day) ?? { node: element("li", "day", date.toLocaleDateString("pl-PL", { day: "numeric", month: "long" })) });
       }
-      const { name, color, avatar, image } = message.mine ? settings : peerInfo();
+      const { name, color, avatar, image } = authorOf(message);
       const key = JSON.stringify([message, message.reply && find(message.reply)?.text, name, color, avatar, image]);
       const old = rows.get(message.id);
       next.set(message.id, old?.key === key ? old : { key, node: row(message) });
@@ -333,7 +356,7 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
   }
 
   function row(message) {
-    const author = message.mine ? settings : peerInfo();
+    const author = authorOf(message);
     const body = element("div", "body");
     const time = new Date(message.time).toLocaleTimeString("pl-PL", { hour: "2-digit", minute: "2-digit" });
     if (message.reply) {
@@ -344,20 +367,24 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
     who.style.setProperty("--nick", COLORS[author.color] ?? COLORS[0]);
     body.append(element("time", "", time), who);
     if (message.deleted) body.append(element("div", "text dim", "Wiadomość usunięta"));
-    else if (message.file) body.append(fileView(message.file));
+    else if (message.file) {
+      body.append(fileView(message.file));
+      if (message.file.missed) body.append(element("small", "error", `Nie doszło do: ${message.file.missed}`));
+    }
     else {
       const text = element("div", "text", format(message.text));
       if (/^(\p{Extended_Pictographic}\uFE0F?\s*){1,6}$/u.test(message.text)) text.classList.add("jumbo");
       if (message.edited) text.append(element("small", "dim", " (edytowano)"));
-      if (message.mine && !message.sent) text.append(element("small", "dim pending", " · czeka na odbiorcę"));
+      if (message.mine && !message.got.length) text.append(element("small", "dim pending", " · czeka na odbiorcę"));
       body.append(text);
     }
-    const emoji = [...new Set([...message.theirReactions, ...message.myReactions])];
+    const all = Object.values(message.reactions).flat();
+    const emoji = [...new Set(all)];
     if (emoji.length) {
       body.append(element("div", "reactions", ...emoji.map((one) => {
-        const count = message.theirReactions.includes(one) + message.myReactions.includes(one);
+        const count = all.filter((other) => other === one).length;
         const chip = button(`Reakcja ${one}`, `${one} ${count}`, () => react(message, one));
-        chip.setAttribute("aria-pressed", String(message.myReactions.includes(one)));
+        chip.setAttribute("aria-pressed", String(message.reactions[settings.person]?.includes(one) ?? false));
         return chip;
       })));
     }
@@ -412,14 +439,21 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
     field.style.height = `${Math.min(field.scrollHeight, 180)}px`;
   }
 
-  function showTyping() {
-    $("typing").textContent = `${peerInfo().name || "Znajomy"} pisze…`;
-    clearTimeout(typingTimer);
-    typingTimer = setTimeout(hideTyping, 4000);
+  function showTyping({ person, name }) {
+    clearTimeout(typing.get(person)?.timer);
+    typing.set(person, { name, timer: setTimeout(() => hideTyping(person), 4000) });
+    drawTyping();
   }
 
-  function hideTyping() {
-    $("typing").textContent = "";
+  function hideTyping(person) {
+    clearTimeout(typing.get(person)?.timer);
+    typing.delete(person);
+    drawTyping();
+  }
+
+  function drawTyping() {
+    const names = [...typing.values()].map(({ name }) => name);
+    $("typing").textContent = names.length > 2 ? "Kilka osób pisze…" : names.length ? `${names.join(" i ")} ${names.length > 1 ? "piszą" : "pisze"}…` : "";
   }
 
   function openEmoji(anchor, messageId = null) {
@@ -449,7 +483,7 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
     grow();
     if (Date.now() - typingSent > 2500 && $("message").value && !editing) {
       typingSent = Date.now();
-      deliver({ op: "typing" });
+      for (const person of people()) deliver({ op: "typing" }, person);
     }
   });
   $("message").addEventListener("keydown", (event) => {
@@ -504,5 +538,5 @@ export function createChat({ deliver, filesReady, onFiles, onIncoming, peerInfo,
     changed();
   });
 
-  return { open, receive, resend, render, addFile, updateFile };
+  return { open, receive, resend, render, addFile, updateFile, has: (id) => Boolean(find(id)) };
 }

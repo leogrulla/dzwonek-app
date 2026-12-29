@@ -2,7 +2,7 @@
 import { settings } from "./settings.js";
 
 export const context = new AudioContext();
-const master = context.createGain();
+export const master = context.createGain();
 master.gain.value = 0.5;
 master.connect(context.destination);
 
@@ -63,13 +63,43 @@ export function ring(kind) {
 }
 export const stopRinging = () => clearInterval(ringTimer);
 
+// Śpiewający syntezator: brzęczenie jak struny głosowe przepuszczone przez dwa filtry, które robią z niego samogłoskę.
+function voice(start, length, from, to, vowels, volume = 0.9) {
+  const at = context.currentTime + start;
+  const source = context.createOscillator();
+  const gain = context.createGain();
+  source.type = "sawtooth";
+  source.frequency.setValueAtTime(from, at);
+  source.frequency.exponentialRampToValueAtTime(to, at + length);
+  gain.gain.setValueAtTime(0, at);
+  gain.gain.linearRampToValueAtTime(volume, at + 0.03);
+  gain.gain.setValueAtTime(volume, at + length * 0.55);
+  gain.gain.exponentialRampToValueAtTime(0.001, at + length);
+  for (const band of [0, 1]) {
+    const filter = context.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.Q.value = 6;
+    vowels.forEach((vowel, i) => filter.frequency[i ? "linearRampToValueAtTime" : "setValueAtTime"](vowel[band], at + (length * i) / Math.max(1, vowels.length - 1)));
+    source.connect(filter).connect(gain);
+  }
+  gain.connect(master);
+  source.start(at);
+  source.stop(at + length);
+}
+
+const chord = (notes, start, length, options) => notes.forEach((note) => tone(note, start, length, options));
+
 export const SOUNDBOARD = {
-  horn: { icon: "📯", label: "Trąbka", play: () => [0, 0.22, 0.38].forEach((start, i) => [466, 587, 698].forEach((f) => tone(f, start, i === 2 ? 0.9 : 0.16, { type: "sawtooth", volume: 0.14 }))) },
-  drums: { icon: "🥁", label: "Ba-dum-tss", play: () => { tone(180, 0, 0.18, { slideTo: 70, volume: 0.7 }); tone(140, 0.22, 0.2, { slideTo: 55, volume: 0.7 }); noise(0.5, 0.9, 7000, 0.6); } },
-  sad: { icon: "😢", label: "Porażka", play: () => [392, 370, 349, 330].forEach((f, i) => tone(f, i * 0.32, i === 3 ? 1.1 : 0.3, { type: "sawtooth", volume: 0.16, slideTo: i === 3 ? 262 : f * 0.98 })) },
-  win: { icon: "🎉", label: "Wygrana", play: () => [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.11, i === 3 ? 0.7 : 0.14, { type: "square", volume: 0.12 })) },
-  coin: { icon: "💰", label: "Moneta", play: () => { tone(988, 0, 0.09, { type: "square", volume: 0.13 }); tone(1319, 0.08, 0.5, { type: "square", volume: 0.13 }); } },
-  laser: { icon: "🔫", label: "Laser", play: () => [0, 0.16, 0.32].forEach((start) => tone(1800, start, 0.15, { type: "sawtooth", slideTo: 120, volume: 0.16 })) },
-  clap: { icon: "👏", label: "Brawa", play: () => { for (let i = 0; i < 28; i++) noise(i * 0.06 + Math.random() * 0.05, 0.07, 1200 + Math.random() * 1200, 0.5); } },
-  bell: { icon: "🔔", label: "Dzwonek", play: () => [880, 1760, 2637].forEach((f, i) => tone(f, 0, 1.8 - i * 0.4, { volume: 0.25 / (i + 1) })) },
+  bruh: { icon: "🗿", label: "Bruh", play: () => { noise(0, 0.05, 300, 0.8); voice(0.02, 0.75, 125, 68, [[320, 1000], [640, 1150], [560, 1050]]); } },
+  boom: { icon: "💥", label: "Boom", play: () => { tone(120, 0, 1.6, { slideTo: 32, volume: 0.9 }); noise(0, 0.25, 160, 1); chord([55, 82.5], 0.03, 1.8, { type: "triangle", volume: 0.3 }); } },
+  sus: { icon: "🤨", label: "Sus", play: () => { chord([146.8, 207.7], 0, 0.4, { type: "sawtooth", volume: 0.14 }); chord([138.6, 196, 277.2], 0.45, 1.3, { type: "sawtooth", volume: 0.14 }); } },
+  nah: { icon: "🙅", label: "Nah", play: () => { voice(0, 0.22, 170, 190, [[300, 900], [750, 1300]]); voice(0.27, 0.6, 175, 95, [[300, 900], [800, 1300], [700, 1200]]); } },
+  yeet: { icon: "🚀", label: "Yeet", play: () => { voice(0, 0.5, 190, 480, [[300, 2200], [320, 2400]]); noise(0.35, 0.6, 2600, 0.7); tone(400, 0.4, 0.7, { slideTo: 1900, volume: 0.15 }); } },
+  cringe: { icon: "😬", label: "Cringe", play: () => { tone(900, 0, 0.12, { type: "sawtooth", slideTo: 2400, volume: 0.2 }); tone(2300, 0.12, 0.28, { type: "sawtooth", slideTo: 220, volume: 0.2 }); noise(0.05, 0.35, 3200, 0.7); } },
+  aura: { icon: "✨", label: "+1000 aury", play: () => [220, 277.2, 329.6, 415.3, 554.4, 659.3].forEach((note, i) => tone(note, i * 0.09, 1.9 - i * 0.12, { type: "triangle", volume: 0.2 })) },
+  minus: { icon: "📉", label: "-1000 aury", play: () => [494, 440, 370, 311, 247].forEach((note, i) => tone(note, i * 0.13, i === 4 ? 1.1 : 0.16, { type: "square", slideTo: i === 4 ? 98 : note * 0.94, volume: 0.13 })) },
+  rizz: { icon: "😏", label: "Rizz", play: () => [[233, 0], [277, 0.16], [349, 0.32], [415, 0.55], [392, 0.72], [311, 1]].forEach(([note, at], i) => { tone(note, at, i === 5 ? 0.9 : 0.24, { type: "sawtooth", slideTo: note * 1.03, volume: 0.13 }); tone(note / 2, at, 0.3, { type: "triangle", volume: 0.15 }); }) },
+  cooked: { icon: "🍳", label: "Cooked", play: () => { for (let i = 0; i < 34; i++) noise(i * 0.035 + Math.random() * 0.03, 0.06, 4200 + Math.random() * 3500, 0.45); [0, 0.14].forEach((at) => tone(2093, 1.2 + at, 0.9, { volume: 0.25 })); } },
+  win: { icon: "🏆", label: "W", play: () => { [392, 494, 440, 587].forEach((note, i) => chord([note, note * 1.26], i * 0.12, i === 3 ? 0.9 : 0.1, { type: "square", volume: 0.09 })); noise(0.36, 0.7, 6500, 0.4); } },
+  honk: { icon: "🤡", label: "Honk", play: () => [0, 0.28].forEach((at) => { voice(at, 0.2, 330, 250, [[600, 1500], [420, 1200]]); tone(330, at, 0.18, { type: "square", slideTo: 240, volume: 0.1 }); }) },
 };

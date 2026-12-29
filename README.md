@@ -1,30 +1,32 @@
 # Dzwonek
 
-Prywatny kanał dla dwóch osób w przeglądarce, jak jeden kanał Discorda: rozmowa głosowa, stream ekranu do 4K i 60 klatek
-na sekundę z dźwiękiem, kamera, czat, pliki i dźwięki. Bez instalowania, kont i własnego serwera: wysyłasz znajomemu
-link, on go otwiera, dzwonisz, on odbiera.
+Prywatny kanał dla Ciebie i znajomych w przeglądarce, jak jeden kanał Discorda: rozmowa głosowa, stream ekranu do 4K i 60 klatek
+na sekundę z dźwiękiem, kamera, czat, pliki i dźwięki. Bez instalowania, kont i własnego serwera: wysyłasz znajomym
+link, oni go otwierają, dzwonisz, oni odbierają. Aplikacja nie ma ustawionego limitu osób (patrz „Ile osób”).
 
 ## Jak zacząć
 
 1. Otwórz stronę Dzwonka, wpisz imię i kliknij **Wejdź**.
-2. Kliknij **Kopiuj link** i wyślij go znajomemu, najlepiej w prywatnej wiadomości.
+2. Kliknij **Kopiuj link** i wyślij go znajomym, najlepiej w prywatnej wiadomości.
 3. Znajomy otwiera link w przeglądarce, wpisuje imię i klika **Wejdź**. Od tej chwili możecie pisać na czacie.
-4. Kliknij **Zadzwoń**. U niego zadzwoni i pojawi się **Odbierz**.
+4. Kliknij **Zadzwoń**. Zadzwoni u wszystkich obecnych i pojawi się **Odbierz**. Kto przyjdzie później, klika **Dołącz**.
 5. Przeglądarka zapyta o mikrofon. Trzeba się zgodzić.
 
-Ten sam link działa wielokrotnie i prowadzi zawsze do tego samego kanału. Możecie go zapisać w zakładkach. Obie osoby
-muszą mieć otwartą stronę, żeby było słychać dzwonek.
+Ten sam link działa wielokrotnie i prowadzi zawsze do tego samego kanału. Możecie go zapisać w zakładkach. Trzeba mieć
+otwartą stronę, żeby słyszeć dzwonek.
 
 ## Funkcje
 
 ### Rozmowa
 
-- Dzwonienie, odbieranie, odrzucanie, anulowanie i rozłączanie. Gdy obie osoby zadzwonią naraz, rozmowa się zaczyna.
+- Dzwonienie, odbieranie, odrzucanie, anulowanie i rozłączanie. Gdy dwie osoby zadzwonią naraz, rozmowa się zaczyna.
+- Do trwającej rozmowy można dołączyć i z niej wyjść, a reszta rozmawia dalej.
 - Nieodebrane połączenie kończy się po 45 sekundach.
-- **Głośność znajomego** od 0 do 200%, zapamiętywana.
+- **Osobna głośność każdej osoby** od 0 do 200%, zapamiętywana. Kreska na środku paska to 100%, powyżej pasek robi się
+  żółty. Ikona głośnika wycisza i przywraca, dwuklik na pasku wraca do 100%.
 - **Wyciszenie** mikrofonu (klawisz `M`) i **ogłuszenie** (klawisz `D`): nie słyszysz i nie jesteś słyszany.
 - **Naciśnij i mów** z wybranym klawiszem. Działa tylko, gdy karta z Dzwonkiem jest aktywna.
-- Zielona ramka pokazuje, kto mówi. Widać też czas rozmowy, opóźnienie oraz to, że znajomy jest wyciszony lub ogłuszony.
+- Jasnoniebieska ramka pokazuje, kto mówi. Widać też czas rozmowy, opóźnienie oraz to, że znajomy jest wyciszony lub ogłuszony.
 - Tłumienie szumów, usuwanie echa i automatyczna głośność mikrofonu, każde do wyłączenia.
 - Wybór mikrofonu, głośnika i kamery, także w trakcie rozmowy, oraz sprawdzenie mikrofonu.
 - Po chwilowej utracie sieci rozmowa próbuje się wznowić przez 30 sekund.
@@ -38,14 +40,16 @@ muszą mieć otwartą stronę, żeby było słychać dzwonek.
   stopień i o tym informuje. Większy obraz można potem wybrać ponownie.
 - **Dźwięk streama** stereo, z **osobnym suwakiem głośności** od 0 do 200%.
 - Pełny ekran (także dwuklikiem), małe okno nad innymi programami, prawdziwa rozdzielczość, klatki i przepływność.
-- Streamować mogą obie osoby jednocześnie.
+- Streamować może kilka osób naraz. Ogląda się jeden stream, a na inny przechodzi przyciskiem **Oglądaj stream**.
+- Obraz jest wysyłany tylko do tych, którzy go oglądają.
 
 ### Kamera, czat, pliki i dźwięki
 
 - Kamera 720p (klawisz `V`).
 - Czat działa też bez dzwonienia: odpowiedzi, edycja (strzałka w górę), usuwanie, reakcje, emoji, „pisze…”, linki
   oraz `**pogrubienie**`, `*kursywa*`, `~~skreślenie~~` i kod w odwrotnych apostrofach.
-- Wiadomość wysłana do nieobecnej osoby ma dopisek „czeka na odbiorcę”. Dojdzie, gdy oboje będziecie mieć otwartą stronę.
+- Wiadomość, której nikt jeszcze nie dostał, ma dopisek „czeka na odbiorcę”. Dojdzie, gdy będziecie razem na stronie.
+- Nowa osoba na kanale dostaje wcześniejsze wiadomości (do 100 ostatnich) od obecnych autorów.
 - Historia (do 300 wiadomości) zostaje w Twojej przeglądarce, zaszyfrowana kluczem z linku.
 - Przycisk **+** pyta, co chcesz wysłać: zdjęcie lub film, muzykę, dokument albo inny plik. Okno wyboru pokazuje wtedy
   tylko pasujące pliki. Pliki można też przeciągnąć na stronę albo wkleić.
@@ -53,7 +57,11 @@ muszą mieć otwartą stronę, żeby było słychać dzwonek.
 - Zdjęcia, filmy i muzykę widać i słychać od razu na czacie, a zdjęcie można powiększyć. Resztę się pobiera.
 - Pliki wysyła się tylko w trakcie rozmowy, bo idą bezpośrednio. Od otwarcia
   strony można odebrać łącznie 1 GB. Odebrane pliki trzeba pobrać przed zamknięciem karty.
-- Osiem dźwięków (soundboard), które słyszą obie osoby.
+- Plik idzie osobno do każdej osoby w rozmowie. Gdy do kogoś nie dojdzie, widać, do kogo.
+- **Soundboard**, który słyszą wszyscy w rozmowie: Bruh, Boom, Sus, Nah, Yeet, Cringe, +1000 aury, -1000 aury, Rizz, Cooked,
+  W, Honk. Są zrobione od zera w kodzie, to nie nagrania z internetu.
+- Do soundboardu można dodać do 6 własnych dźwięków. Z pliku brane jest pierwsze 5 sekund. Dźwięki zostają
+  w Twojej przeglądarce, a do innych trafiają przy pierwszym użyciu.
 - Awatar: na start losowa postać z własnej ekipy Dzwonka (Pieróg, Ogór, Gołąb, Skarpeta, Szop, Kaktus, Czajnik, Tost).
   W ustawieniach można wybrać inną albo wgrać własny obrazek. Do tego własne imię i kolor.
 
@@ -63,10 +71,22 @@ muszą mieć otwartą stronę, żeby było słychać dzwonek.
 - Dźwięk całego komputera jest dostępny tylko w przeglądarkach, które umieją wyciąć z niego głos rozmówcy. W pozostałych
   można przekazać dźwięk karty, bo inaczej znajomy słyszałby sam siebie.
 
+## Ile osób
+
+Aplikacja nie ma wpisanego limitu, ale prawdziwa nieskończoność nie jest możliwa bez serwera. Nie ma serwera, więc każdy
+łączy się z każdym:
+
+- Głos jest lekki. Im więcej osób, tym więcej połączeń utrzymuje każdy komputer.
+- **Stream jest wysyłany osobno do każdego widza**, więc przy 5 widzach komputer streamującego koduje i wysyła go pięć razy.
+  Aby to złagodzić, przy więcej niż dwóch widzach aplikacja zmniejsza przepływność na osobę. Przy wielu widzach wybierz
+  720p lub 1080p.
+- Przy więcej niż trzech rozmówcach spada też przepływność kamery.
+- Sprawdzono rozmowę czterech osób ze streamem, na jednym komputerze. Większych grup nie sprawdzano.
+
 ## Od czego zależy jakość streama
 
 - Ekran udostępniającego musi mieć co najmniej 3840×2160, żeby obraz był w 4K.
-- Potrzebny jest szybki upload. Największe wartości dla 60 klatek: 12 Mb/s (720p), 25 (1080p), 45 (1440p), 80 (4K).
+- Potrzebny jest szybki upload. Największe wartości dla 60 klatek, dla jednego widza: 12 Mb/s (720p), 25 (1080p), 45 (1440p), 80 (4K).
   Do 30 klatek około połowy z tego. Przy wolniejszym łączu obraz jest po prostu mniej ostry.
 - Aplikacja wybiera H.264, bo koduje go karta graficzna. Bez tego 60 klatek w wysokiej rozdzielczości zwykle się nie uda.
 - Przez pierwsze kilkanaście do trzydziestu sekund przeglądarka sprawdza łącze, więc obraz zaczyna mniej ostro i się poprawia.
@@ -100,45 +120,50 @@ Nic nie jest „w 100% bezpieczne” i Dzwonek też tego nie obiecuje. Zabezpiec
 - Link zawiera losowy klucz 256-bitowy po znaku `#`. Przeglądarka nie wysyła tej części do serwera strony.
 - Wiadomości w skrzynkach są szyfrowane AES-256-GCM kluczem z linku. Skrzynki nie widzą imion, adresów IP ani treści.
 - Kopie i odtworzone wiadomości są odrzucane.
-- **Kod bezpieczeństwa** (6 cyfr) pozwala wykryć podsłuch pośrednika, który zdobył link. Przeczytajcie go sobie na głos.
-  Ten sam kod po obu stronach oznacza, że łączycie się bezpośrednio ze sobą. Mikrofon jest podłączany dopiero po jego pokazaniu.
+- **Kod bezpieczeństwa** (6 cyfr) pozwala wykryć podsłuch pośrednika, który zdobył link. Każda para osób ma własny kod.
+  Przeczytajcie go sobie na głos. Ten sam kod po obu stronach oznacza, że łączycie się bezpośrednio ze sobą. Mikrofon jest podłączany dopiero po jego pokazaniu.
 - Mikrofon włącza się dopiero po kliknięciu **Zadzwoń**, **Odbierz** lub sprawdzania mikrofonu.
 - Strona nie ma zewnętrznych bibliotek, reklam ani statystyk. Content-Security-Policy blokuje obcy kod.
 
 Czego to nie zabezpiecza:
 
-- **Kto ma link, może wejść do wolnego kanału**, zadzwonić, pisać i odczytać wiadomości czatu nagrane ze skrzynek. Gdy
+- **Kto ma link, może wejść na kanał, także do trwającej rozmowy**, pisać i czytać czat. Widać go na liście, a o wejściu
+  do rozmowy informuje dźwięk i napis. Może też odczytać wiadomości czatu nagrane ze skrzynek. Gdy
   link wycieknie, otwórz stronę bez części po `#`, a dostaniesz nowy kanał.
 - Kto ma dostęp do Twojej przeglądarki i linku (np. w jej historii), odczyta historię czatu. Przycisk **Wyczyść** ją usuwa.
 - Rozmówcy mogą poznać nawzajem swoje adresy IP, bo łączą się bezpośrednio.
-- Trzeba ufać kontu GitHub, z którego pochodzi strona, oraz przeglądarkom i komputerom obu osób.
+- Trzeba ufać kontu GitHub, z którego pochodzi strona, oraz przeglądarkom i komputerom wszystkich osób.
 - Operator skrzynki widzi adres IP łączącego się, godziny i wielkość zaszyfrowanych wiadomości.
 - Ktoś może zakłócić zestawianie rozmowy, ale nie może jej w ten sposób odczytać.
 
 ## Ograniczenia
 
-- Kanał jest tylko dla dwóch osób i nie łączy się ze zwykłymi numerami telefonu.
-- **W niektórych sieciach połączenie się nie uda**, np. w firmowych albo gdy obie osoby są za restrykcyjnym NAT-em.
+- Liczbę osób ogranicza łącze i komputer każdego uczestnika. Dzwonek nie łączy się ze zwykłymi numerami telefonu.
+- **W niektórych sieciach połączenie się nie uda**, np. w firmowych albo gdy dwie osoby są za restrykcyjnym NAT-em.
   Pomaga inne Wi-Fi. Pełne rozwiązanie to serwer pośredniczący TURN, którego aplikacja nie ma.
 - Publiczne skrzynki są darmowe i nikt nie gwarantuje ich działania.
 - Telefony zwykle nie pozwalają udostępniać ekranu z przeglądarki. Mogą go oglądać.
 - Sprawdzane w Chrome na Windows. Firefox, Safari i telefony nie były testowane.
-- Po aktualizacji strony obie osoby muszą ją odświeżyć.
+- Po aktualizacji strony wszyscy muszą ją odświeżyć.
 
 ## Pliki
 
 | Plik | Rola |
 | --- | --- |
 | `index.html`, `style.css` | wygląd strony |
-| `app.js` | obecność, dzwonienie, rozmowa, stream, kamera, pliki, ustawienia |
+| `app.js` | obecność, dzwonienie, rozmowa, stream, kamera, okno ustawień |
+| `link.js` | jedno bezpośrednie połączenie z jedną osobą i jej kod bezpieczeństwa |
+| `files.js` | wysyłanie i odbieranie plików |
+| `volume.js` | pasek głośności |
+| `soundboard.js` | klawisze soundboardu i własne dźwięki |
 | `chat.js` | czat i jego zaszyfrowana historia |
-| `sounds.js` | dzwonek, sygnały i soundboard, tworzone w przeglądarce bez plików dźwiękowych |
+| `sounds.js` | dzwonek, sygnały i wbudowane dźwięki soundboardu, tworzone w przeglądarce bez plików dźwiękowych |
 | `settings.js` | ustawienia zapamiętywane w przeglądarce, lista awatarów i kolorów |
 | `avatars/` | osiem postaci narysowanych dla Dzwonka |
 | `fonts/` | czcionka Bricolage Grotesque i jej licencja (SIL OFL 1.1) |
 | `crypto.js` | szyfrowanie wiadomości i kod bezpieczeństwa |
 | `mqtt.js` | mały klient skrzynek wiadomości |
-| `tests/test_call.py` | testy z dwiema prawdziwymi przeglądarkami Chrome |
+| `tests/test_call.py` | testy z prawdziwymi przeglądarkami Chrome, do czterech osób naraz |
 | `requirements-dev.txt` | pakiety potrzebne tylko do testów |
 | `.nojekyll` | każe GitHub Pages podać pliki bez przetwarzania |
 

@@ -27,6 +27,8 @@
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-8l-5 4v-4H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/></symbol>
     <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 0 1 0 6M18.500 6.500a8 8 0 0 1 0 11"/></symbol>
+    <symbol id="i-volume-low" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 0 1 0 6"/></symbol>
+    <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16.500 9.500l5 5M21.500 9.500l-5 5"/></symbol>
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
     <symbol id="i-pip" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></symbol>
@@ -45,7 +47,7 @@
     <div class="start-box">
       <p class="brand"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg> Dzwonek</p>
       <h1>Dołącz do kanału</h1>
-      <p class="dim">Prywatny kanał dla dwóch osób: głos, ekran, kamera i czat.</p>
+      <p class="dim">Prywatny kanał dla Ciebie i znajomych: głos, ekran, kamera i czat.</p>
       <label for="name">Twoje imię</label>
       <input id="name" maxlength="30" autocomplete="given-name" required>
       <button class="primary" type="submit">Wejdź</button>
@@ -58,15 +60,14 @@
       <p class="brand"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg> Dzwonek</p>
       <p id="server" role="status"></p>
       <span class="push"></span>
-      <p id="code-line" hidden title="Przeczytajcie ten kod na głos. Ten sam u obu osób oznacza, że nikt nie podsłuchuje."><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span class="code-label">Kod</span> <b id="code"></b></p>
+      <button id="code-line" type="button" popovertarget="codes-box" title="Kody bezpieczeństwa" hidden><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span class="code-label">Kod</span> <b id="code"></b></button>
       <button id="toggle-chat" type="button" title="Czat" aria-label="Pokaż lub ukryj czat" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span id="unread" hidden></span></button>
       <button id="open-settings" type="button" title="Ustawienia" aria-label="Ustawienia"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span class="avatar" data-avatar="me"></span></button>
     </header>
 
     <aside id="sidebar">
-      <h2>Na kanale</h2>
+      <h2>Na kanale <span id="member-count"></span></h2>
       <ul id="members">
-        <li id="member-peer"><span class="avatar" data-avatar="peer"></span><span class="member-name"><b data-name="peer"></b><small id="peer-note"></small></span><span class="flags" data-flags="peer"></span></li>
         <li id="member-me"><span class="avatar" data-avatar="me"></span><span class="member-name"><b data-name="me"></b><small id="me-note"></small></span><span class="flags" data-flags="me"></span></li>
       </ul>
       <button class="wide" type="button" data-copy><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg> Kopiuj link</button>
@@ -75,24 +76,24 @@
 
     <main>
       <section id="lobby" class="center">
-        <span class="avatar huge" data-avatar="peer"></span>
-        <h1 id="peer-status">Czekam na drugą osobę</h1>
+        <div id="lobby-faces" class="faces"></div>
+        <h1 id="peer-status">Czekam na znajomych</h1>
         <p id="lobby-hint"></p>
         <div class="row">
-          <button id="call" class="primary big" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg> Zadzwoń</button>
+          <button id="call" class="primary big" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg> <span id="call-label">Zadzwoń</span></button>
           <button id="copy" class="big" type="button" data-copy><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg> Kopiuj link</button>
         </div>
       </section>
 
       <section id="outgoing" class="center">
-        <span class="avatar huge ringing" data-avatar="peer"></span>
-        <h1>Dzwonię: <span data-name="peer"></span></h1>
+        <div id="outgoing-faces" class="faces ringing"></div>
+        <h1 id="outgoing-title"></h1>
         <button id="cancel" class="danger big" type="button"><svg class="icon" aria-hidden="true"><use href="#i-hangup"/></svg> Anuluj</button>
       </section>
 
       <section id="incoming" class="center" role="alertdialog" aria-labelledby="incoming-title">
-        <span class="avatar huge ringing" data-avatar="peer"></span>
-        <h1 id="incoming-title">Dzwoni <span data-name="peer"></span></h1>
+        <div class="faces ringing"><span id="incoming-face" class="avatar huge"></span></div>
+        <h1 id="incoming-title"></h1>
         <div class="row">
           <button id="accept" class="primary big" type="button"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg> Odbierz</button>
           <button id="decline" class="danger big" type="button"><svg class="icon" aria-hidden="true"><use href="#i-hangup"/></svg> Odrzuć</button>
@@ -102,28 +103,24 @@
       <section id="stage" aria-label="Rozmowa">
         <article id="tile-screen" class="tile" hidden>
           <video id="remote-screen" autoplay playsinline muted></video>
-          <p class="tag"><b class="live">LIVE</b> <span data-name="peer"></span> <span id="screen-info"></span></p>
+          <p class="tag"><b class="live">LIVE</b> <span id="screen-name"></span> <span id="screen-info"></span></p>
           <div class="tile-tools">
-            <label class="volume" title="Głośność streama"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg><input id="stream-volume" type="range" min="0" max="200" step="5" aria-label="Głośność streama"><output for="stream-volume"></output></label>
+            <div id="stream-volume"></div>
             <span id="stream-silent" class="hint">bez dźwięku</span>
             <button id="pip" type="button" title="Małe okno" aria-label="Małe okno"><svg class="icon" aria-hidden="true"><use href="#i-pip"/></svg></button>
             <button id="fullscreen" type="button" title="Pełny ekran" aria-label="Pełny ekran"><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg></button>
           </div>
         </article>
+        <div id="people">
         <article id="tile-share" class="tile" hidden>
           <div class="tile-center"><svg class="icon" aria-hidden="true"><use href="#i-screen"/></svg><b>Udostępniasz ekran</b><span id="share-info"></span><button id="share-options" type="button">Zmień jakość</button></div>
-        </article>
-        <article id="tile-peer" class="tile">
-          <video id="remote-camera" autoplay playsinline muted hidden></video>
-          <span class="avatar huge" data-avatar="peer"></span>
-          <p class="tag"><span data-flags="peer"></span><span data-name="peer"></span></p>
-          <div class="tile-tools"><label class="volume" title="Głośność rozmówcy"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg><input id="voice-volume" type="range" min="0" max="200" step="5" aria-label="Głośność rozmówcy"><output for="voice-volume"></output></label></div>
         </article>
         <article id="tile-me" class="tile">
           <video id="local-camera" autoplay playsinline muted hidden></video>
           <span class="avatar huge" data-avatar="me"></span>
           <p class="tag"><span data-flags="me"></span><span data-name="me"></span></p>
         </article>
+        </div>
       </section>
 
       <footer id="bar">
@@ -164,7 +161,16 @@
   </div>
 
   <div id="emoji" popover aria-label="Wybierz emoji"></div>
-  <div id="soundboard" popover aria-label="Dźwięki"></div>
+  <div id="soundboard" popover aria-label="Dźwięki">
+    <div id="sound-keys"></div>
+    <div id="own-sounds"></div>
+    <button id="add-sound" type="button">Dodaj własny dźwięk (do 5 sekund)</button>
+    <input id="sound-file" type="file" accept="audio/*,video/mp4" hidden>
+  </div>
+  <div id="codes-box" popover>
+    <p>Przeczytajcie sobie te cyfry na głos. Takie same u obu osób oznaczają, że nikt nie podsłuchuje.</p>
+    <ul id="codes"></ul>
+  </div>
   <div id="attach-menu" popover aria-label="Co chcesz wysłać?">
     <button type="button" data-accept="image/*,video/*"><svg class="icon" aria-hidden="true"><use href="#i-image"/></svg><span>Zdjęcie lub film<small>Znajomy zobaczy je od razu na czacie</small></span></button>
     <button type="button" data-accept="audio/*"><svg class="icon" aria-hidden="true"><use href="#i-sound"/></svg><span>Muzyka lub nagranie<small>Do odsłuchania na czacie</small></span></button>
@@ -189,6 +195,7 @@
       <fieldset><legend>Gdy łącze nie nadąża, zachowaj</legend><div class="choices">
         <label><input type="radio" name="priority" value="motion"><span>płynność</span></label><label><input type="radio" name="priority" value="detail"><span>ostrość tekstu</span></label></div></fieldset>
       <p id="sound-hint" class="dim small"></p>
+      <p id="crowd-hint" class="dim small">Każdy widz dostaje obraz osobno z Twojego komputera. Przy kilku osobach wybierz 1080p albo 720p.</p>
       <div class="row end">
         <button id="share-close" type="button">Zamknij</button>
         <button id="share-stop" class="danger" type="button">Zakończ</button>
@@ -224,8 +231,18 @@
     </form>
   </dialog>
 
+  <template id="member-template"><li><span class="avatar"></span><span class="member-name"><b class="name"></b><small class="note"></small></span><span class="flags" data-flags></span></li></template>
+  <template id="tile-template">
+    <article class="tile person">
+      <video autoplay playsinline muted hidden></video>
+      <span class="avatar huge"></span>
+      <button class="watch primary" type="button" hidden>Oglądaj stream</button>
+      <p class="tag"><span data-flags></span><span class="name"></span></p>
+      <div class="tile-tools"></div>
+    </article>
+  </template>
+
   <p id="toast" role="alert" hidden></p>
-  <audio id="remote-voice" autoplay></audio>
   <audio id="remote-screen-sound" autoplay></audio>
   <script type="module" src="app.js"></script>
 </body>

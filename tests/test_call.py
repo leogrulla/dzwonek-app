@@ -3,9 +3,12 @@
 import asyncio
 import contextlib
 import functools
+import io
+import math
 import re
 import ssl
 import threading
+import wave
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -107,6 +110,9 @@ class Broker:
         return ["--ignore-certificate-errors", "--host-resolver-rules=" + ", ".join(rules)]
 
 
+ThreadingHTTPServer.request_queue_size = 64  # strona pobiera kilkanaście plików naraz
+
+
 class Quiet(SimpleHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -129,32 +135,42 @@ def broker():
 
 
 @pytest.fixture
-def pair(site, broker):
-    port = site
-    errors = []
+def crowd(site, broker):
+    """Otwiera kanał dla podanych osób, każdej w osobnej przeglądarce."""
+    errors, browsers = [], []
     with sync_playwright() as playwright:
-        browsers = [playwright.chromium.launch(channel="chrome", args=ARGS + broker.chrome_args()) for _ in range(2)]
-        pages = []
-        for browser, name in zip(browsers, ("Leo", "Ziomek")):
-            page = browser.new_context(permissions=["microphone", "camera"]).new_page()
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("console", lambda m: errors.append(m.text) if m.type == "error" and "WebSocket" not in m.text else None)
-            page.add_init_script(FAKE_SCREEN)
-            # Zapamiętujemy połączenie, żeby test mógł zmierzyć, co naprawdę dociera.
-            page.add_init_script(
-                "const P = RTCPeerConnection; window.RTCPeerConnection = class extends P "
-                "{ constructor(...a) { super(...a); window.pc = this; } };"
-            )
-            page.goto(pages[0].url if pages else f"http://localhost:{port}/")
-            page.fill("#name", name)
-            page.click("text=Wejdź")
-            pages.append(page)
-        for page in pages:
-            expect(page.locator("#call")).to_be_enabled(timeout=10_000)
-        yield pages
+        def open_channel(*names, link=None):
+            pages = []
+            for name in names:
+                browsers.append(playwright.chromium.launch(channel="chrome", args=ARGS + broker.chrome_args()))
+                page = browsers[-1].new_context(permissions=["microphone", "camera"]).new_page()
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") and "WebSocket" not in m.text else None)
+                page.add_init_script(FAKE_SCREEN)
+                # Zapamiętujemy połączenia, żeby test mógł zmierzyć, co naprawdę dociera.
+                page.add_init_script(
+                    "const P = RTCPeerConnection; window.pcs = []; window.RTCPeerConnection = class extends P "
+                    "{ constructor(...a) { super(...a); window.pc = this; pcs.push(this); } };"
+                )
+                page.goto(link or f"http://localhost:{site}/")
+                link = link or page.url
+                page.fill("#name", name)
+                page.click("text=Wejdź")
+                pages.append(page)
+            return pages
+
+        yield open_channel
         for browser in browsers:
             browser.close()
     assert errors == []
+
+
+@pytest.fixture
+def pair(crowd):
+    pages = crowd("Leo", "Ziomek")
+    for page in pages:
+        expect(page.locator("#call")).to_be_enabled(timeout=10_000)
+    return pages
 
 
 def connect(leo, ziomek):
@@ -211,7 +227,7 @@ def test_screen_arrives_in_4k(pair):
     leo.click("#share")
     leo.click("#share-stop")
     expect(ziomek.locator("#tile-screen")).to_be_hidden()
-    expect(ziomek.locator("#tile-peer")).to_be_visible()
+    expect(ziomek.locator(".person")).to_be_visible()
 
 
 def test_decline_cancel_and_call_again(pair):
@@ -257,15 +273,88 @@ def test_call_survives_dead_mailboxes_and_still_hangs_up(pair, broker):
     expect(ziomek.locator("body")).to_have_attribute("data-phase", "lobby", timeout=10_000)
 
 
-def test_third_person_is_told_the_room_is_full(pair, broker):
+def test_group_call_with_late_joiner(crowd):
+    pages = leo, ziomek, ala = crowd("Leo", "Ziomek", "Ala")
+    for page in pages:
+        expect(page.locator("#members li")).to_have_count(3, timeout=10_000)
+    leo.click("#call")
+    ziomek.click("#accept")
+    ala.click("#accept")
+    for page in pages:
+        expect(page.locator("#call-state")).to_have_text("Rozmowa trwa", timeout=15_000)
+        expect(page.locator(".person")).to_have_count(2)
+        expect(page.locator("#code")).to_have_text("2 osoby")
+    # Każda para widzi ten sam kod, ale różne pary mają różne.
+    codes = [page.evaluate("Object.fromEntries([...document.querySelectorAll('#codes li')].map(li => [li.firstChild.data, li.lastChild.textContent]))") for page in pages]
+    assert codes[0]["Ziomek"] == codes[1]["Leo"] and codes[0]["Ala"] == codes[2]["Leo"] and codes[1]["Ala"] == codes[2]["Ziomek"]
+    leo.wait_for_timeout(2000)
+    voices = ("async () => (await Promise.all(pcs.filter(pc => pc.connectionState === 'connected').map(async pc => "
+              "[...(await pc.getStats()).values()].find(s => s.type === 'inbound-rtp' && s.mid === '0')?.totalAudioEnergy ?? 0)))")
+    for page in pages:
+        heard = page.evaluate(voices)
+        assert len(heard) == 2 and min(heard) > 0.001
+    # Stream dochodzi do obu widzów, a czwarta osoba dołącza do trwającej rozmowy i też go widzi.
+    share(leo, resolution="720")
+    for page in (ziomek, ala):
+        expect(page.locator("#screen-info")).to_contain_text("kl./s", timeout=15_000)
+    ala.fill("#message", "siema wszystkim")
+    ala.press("#message", "Enter")
+    for page in (leo, ziomek):
+        expect(page.locator("#messages .text")).to_have_text("siema wszystkim")
+    [ola] = crowd("Ola", link=leo.url)
+    expect(ola.locator("#peer-status")).to_have_text("Trwa rozmowa", timeout=10_000)
+    expect(ola.locator("#messages .text")).to_have_text("siema wszystkim", timeout=10_000)
+    ola.click("#call")
+    expect(ola.locator(".person")).to_have_count(3, timeout=15_000)
+    expect(ola.locator("#screen-info")).to_contain_text("kl./s", timeout=15_000)
+    # Wyjście streamującego nie kończy rozmowy pozostałych.
+    leo.click("#hangup")
+    for page in (ziomek, ala, ola):
+        expect(page.locator(".person")).to_have_count(2)
+        expect(page.locator("#tile-screen")).to_be_hidden()
+        expect(page.locator("#call-state")).to_have_text("Rozmowa trwa")
+    expect(leo.locator("#call-label")).to_have_text("Dołącz", timeout=10_000)
+
+
+def test_choosing_between_two_streams(crowd):
+    leo, ziomek, ala = crowd("Leo", "Ziomek", "Ala")
+    expect(leo.locator("#members li")).to_have_count(3, timeout=10_000)
+    expect(ala.locator("#members li")).to_have_count(3, timeout=10_000)
+    leo.click("#call")
+    ziomek.click("#accept")
+    ala.click("#accept")
+    expect(ala.locator(".person")).to_have_count(2, timeout=15_000)
+    expect(ala.locator("#call-state")).to_have_text("Rozmowa trwa", timeout=15_000)
+    ala.wait_for_timeout(1000)
+    share(leo, resolution="720")
+    expect(ala.locator("#screen-name")).to_have_text("Leo", timeout=15_000)
+    share(ziomek, resolution="720")
+    ala.click(".watch:visible")
+    expect(ala.locator("#screen-name")).to_have_text("Ziomek")
+    expect(ala.locator("#screen-info")).to_contain_text("kl./s", timeout=15_000)
+
+
+def test_sounds_reach_others(pair):
     leo, ziomek = pair
-    third = leo.context.browser.new_context().new_page()
-    third.goto(leo.url)
-    third.fill("#name", "Obcy")
-    third.click("text=Wejdź")
-    expect(third.locator("#server")).to_have_text("W tym kanale są już dwie osoby.", timeout=10_000)
-    expect(third.locator("#call")).to_be_disabled()
+    count = "() => { window.played = 0; for (const kind of [OscillatorNode, AudioBufferSourceNode]) { const real = kind.prototype.start; kind.prototype.start = function (...a) { played++; return real.apply(this, a); }; } }"
     connect(leo, ziomek)
+    ziomek.wait_for_timeout(500)
+    ziomek.evaluate(count)
+    leo.click("#open-sounds")
+    leo.click("#sound-keys >> text=Bruh")
+    ziomek.wait_for_timeout(700)
+    assert ziomek.evaluate("played") > 0
+    # Własny dźwięk: ton w pliku WAV, długi na 7 sekund, więc zostaje pierwsze 5.
+    out = io.BytesIO()
+    with wave.open(out, "wb") as file:
+        file.setparams((1, 2, 8000, 0, "NONE", ""))
+        file.writeframes(b"".join(int(9000 * math.sin(i / 3)).to_bytes(2, "little", signed=True) for i in range(56_000)))
+    leo.set_input_files("#sound-file", {"name": "mem.wav", "mimeType": "audio/wav", "buffer": out.getvalue()})
+    expect(leo.locator("#own-sounds div")).to_have_count(1)
+    before = ziomek.evaluate("played")
+    leo.click("#own-sounds >> text=mem")
+    ziomek.wait_for_timeout(2000)
+    assert ziomek.evaluate("played") == before + 1
 
 
 def test_mailbox_sees_only_ciphertext(pair, broker):
@@ -280,19 +369,26 @@ def test_mailbox_sees_only_ciphertext(pair, broker):
 def test_no_sound_without_security_code(pair):
     """Podsłuchujący, który zataja „reveal”, nie może dostać głosu ani udawać trwającej rozmowy."""
     leo, ziomek = pair
-    source = (Path(__file__).parent.parent / "app.js").read_text("utf-8")
-    assert source.count('send("reveal"') == 1
-    leo.route("**/app.js", lambda route: route.fulfill(
-        body=source.replace('send("reveal"', 'void ("reveal"'), content_type="text/javascript"))
-    leo.reload()
-    leo.click("text=Wejdź")
-    expect(leo.locator("#call")).to_be_enabled(timeout=15_000)
-    leo.click("#call")
+    source = (Path(__file__).parent.parent / "link.js").read_text("utf-8")
+    assert source.count('this.on.send("reveal"') == 1
+    # Ujawnia dzwoniący z niższym numerem, więc podmieniamy kod u obu.
+    for page in pair:
+        page.route("**/link.js", lambda route: route.fulfill(
+            body=source.replace('this.on.send("reveal"', 'void ("reveal"'), content_type="text/javascript"))
+        page.reload()
+        page.click("text=Wejdź")
+    for page in pair:
+        expect(page.locator("#members li")).to_have_count(2, timeout=15_000)
+    leo.click("#call:enabled")
     ziomek.click("#accept")
     ziomek.wait_for_timeout(5000)
-    assert ziomek.evaluate("window.pc.connectionState") == "connected"
-    expect(ziomek.locator("#call-state")).to_have_text("Łączę…")
-    assert received(leo, "audio", "totalAudioEnergy") < 0.0001
+    waiting = [page for page in pair if page.locator("#code-line").is_hidden()]
+    assert len(waiting) == 1  # ten, komu nie ujawniono liczby
+    [victim] = waiting
+    [cheater] = [page for page in pair if page is not victim]
+    assert victim.evaluate("window.pc.connectionState") == "connected"
+    expect(victim.locator("#call-state")).to_have_text("Łączę…")
+    assert received(cheater, "audio", "totalAudioEnergy") < 0.0001
 
 
 def test_quick_hangups_do_not_freeze_the_page(pair):
@@ -318,18 +414,21 @@ def test_stream_has_stereo_sound_and_separate_volumes(pair):
     leo, ziomek = pair
     connect(leo, ziomek)
     share(leo, resolution="720")
-    expect(ziomek.locator("#stream-volume")).to_be_visible(timeout=15_000)
+    expect(ziomek.locator("#stream-volume input")).to_be_visible(timeout=15_000)
     ziomek.wait_for_timeout(2000)
     assert track_energy(ziomek, "2") > 0.01
     assert "stereo=1" in ziomek.evaluate("pc.localDescription.sdp") and "stereo=1" in leo.evaluate("pc.localDescription.sdp")
-    level = "id => { const e = document.getElementById(id); return [e.volume, e.muted]; }"
-    ziomek.fill("#stream-volume", "30")
-    ziomek.fill("#voice-volume", "150")
-    assert ziomek.evaluate(level, "remote-screen-sound") == [0.3, False]
-    assert ziomek.evaluate(level, "remote-voice") == [1, True]  # powyżej 100% gra wzmacniacz
+    level = "() => { const e = document.getElementById('remote-screen-sound'); return [e.volume, e.muted]; }"
+    ziomek.fill("#stream-volume input", "30")
+    ziomek.fill(".person .volume input", "150")  # powyżej 100% gra wzmacniacz
+    assert ziomek.evaluate("Object.values(JSON.parse(localStorage.dzwonek).volumes)") == [150]
+    expect(ziomek.locator(".person .volume")).to_have_class("volume boosted")
+    ziomek.click(".person .volume button")
+    expect(ziomek.locator(".person .volume output")).to_have_text("0")
+    assert ziomek.evaluate(level) == [0.3, False]
     ziomek.click("#deafen")
-    assert ziomek.evaluate(level, "remote-screen-sound") == [0.3, True]
-    expect(leo.locator("#member-peer [data-flags] svg")).to_have_count(1)
+    assert ziomek.evaluate(level) == [0.3, True]
+    expect(leo.locator("#members .flags:not([data-flags=me]) svg")).to_have_count(1)
     leo.wait_for_timeout(1000)  # końcówka dźwięku, która była już w drodze
     before = received(leo, "audio", "totalAudioEnergy")
     leo.wait_for_timeout(1500)
@@ -404,11 +503,11 @@ def test_file_arrives_unchanged_and_camera_works(pair):
     assert Path(download.value.path()).read_bytes() == data
     assert download.value.suggested_filename == "notatki.bin"
     leo.click("#camera")
-    expect(ziomek.locator("#remote-camera")).to_be_visible()
+    expect(ziomek.locator(".person video")).to_be_visible()
     ziomek.wait_for_timeout(2000)
-    assert ziomek.evaluate("document.querySelector('#remote-camera').videoWidth") > 0
+    assert ziomek.evaluate("document.querySelector('.person video').videoWidth") > 0
     leo.click("#camera")
-    expect(ziomek.locator("#remote-camera")).to_be_hidden()
+    expect(ziomek.locator(".person video")).to_be_hidden()
 
 
 def test_controls_stay_reachable_when_both_share(pair):
@@ -508,8 +607,8 @@ def test_attachments_are_prepared_before_sending(pair):
 
 def test_own_avatar_reaches_the_friend(pair):
     leo, ziomek = pair
-    assert "avatars/" in ziomek.get_attribute("#member-peer img", "src")
+    assert "avatars/" in ziomek.get_attribute("#members li:not(#member-me) img", "src")
     leo.click("#open-settings")
     leo.set_input_files("#avatar-file", {"name": "ja.png", "mimeType": "image/png", "buffer": ziomek.screenshot()})
-    expect(ziomek.locator("#member-peer img")).to_have_attribute("src", re.compile("^data:image/jpeg"), timeout=10_000)
+    expect(ziomek.locator("#members li:not(#member-me) img")).to_have_attribute("src", re.compile("^data:image/jpeg"), timeout=10_000)
     expect(leo.locator("#avatars button")).to_have_count(9)
