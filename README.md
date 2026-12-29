@@ -1,19 +1,24 @@
 # Dzwonek
 
 Prywatny kanał dla Ciebie i znajomych w przeglądarce, jak jeden kanał Discorda: rozmowa głosowa, stream ekranu do 4K i 60 klatek
-na sekundę z dźwiękiem, kamera, czat, pliki i dźwięki. Bez instalowania, kont i własnego serwera: wysyłasz znajomym
-link, oni go otwierają, dzwonisz, oni odbierają. Aplikacja nie ma ustawionego limitu osób (patrz „Ile osób”).
+na sekundę z dźwiękiem, kamera, czat, pliki i dźwięki. Bez instalowania, kont i własnego serwera: tworzysz
+kanał z PIN-em, znajomi wpisują ten sam PIN, dzwonisz, oni odbierają. Aplikacja nie ma ustawionego limitu osób (patrz „Ile osób”).
 
 ## Jak zacząć
 
-1. Otwórz stronę Dzwonka, wpisz imię i kliknij **Wejdź**.
-2. Kliknij **Kopiuj link** i wyślij go znajomym, najlepiej w prywatnej wiadomości.
-3. Znajomy otwiera link w przeglądarce, wpisuje imię i klika **Wejdź**. Od tej chwili możecie pisać na czacie.
+1. Wszyscy wchodzą na https://leogrulla.github.io/dzwonek-app/ i wpisują imię.
+2. Jedna osoba wymyśla PIN (od 4 do 12 cyfr) i klika **Utwórz kanał**.
+3. Reszta wpisuje ten sam PIN i klika **Dołącz do kanału**. Od tej chwili możecie pisać na czacie.
 4. Kliknij **Zadzwoń**. Zadzwoni u wszystkich obecnych i pojawi się **Odbierz**. Kto przyjdzie później, klika **Dołącz**.
 5. Przeglądarka zapyta o mikrofon. Trzeba się zgodzić.
 
-Ten sam link działa wielokrotnie i prowadzi zawsze do tego samego kanału. Możecie go zapisać w zakładkach. Trzeba mieć
-otwartą stronę, żeby słyszeć dzwonek.
+PIN widać na kanale, a **Kopiuj zaproszenie** kopiuje gotową wiadomość z adresem i PIN-em.
+
+- Dołączyć można tylko wtedy, gdy ktoś jest na kanale. Gdy wszyscy wyjdą, ktoś musi go utworzyć jeszcze raz.
+- Gdy PIN jest zajęty, Dzwonek o tym powie. PIN-y są wspólne dla wszystkich użytkowników strony.
+- Przeglądarka pamięta 10 ostatnich kanałów. Gdy ktoś, kto już tam był, utworzy kanał z tym samym PIN-em, wróci też czat.
+- Po odświeżeniu strony wystarczy kliknąć **Wróć na kanał**.
+- Trzeba mieć otwartą stronę, żeby słyszeć dzwonek.
 
 ## Funkcje
 
@@ -52,7 +57,7 @@ otwartą stronę, żeby słyszeć dzwonek.
   oraz `**pogrubienie**`, `*kursywa*`, `~~skreślenie~~` i kod w odwrotnych apostrofach.
 - Wiadomość, której nikt jeszcze nie dostał, ma dopisek „czeka na odbiorcę”. Dojdzie, gdy będziecie razem na stronie.
 - Nowa osoba na kanale dostaje wcześniejsze wiadomości (do 100 ostatnich) od obecnych autorów.
-- Historia (do 300 wiadomości) zostaje w Twojej przeglądarce, zaszyfrowana kluczem z linku.
+- Historia (do 300 wiadomości) zostaje w Twojej przeglądarce, zaszyfrowana kluczem kanału.
 - Przycisk **+** pyta, co chcesz wysłać: zdjęcie lub film, muzykę, dokument albo inny plik. Okno wyboru pokazuje wtedy
   tylko pasujące pliki. Pliki można też przeciągnąć na stronę albo wkleić.
 - Wybrane pliki (do 10 naraz, każdy do 100 MB) czekają nad polem pisania. Można któryś usunąć i dopisać wiadomość.
@@ -120,10 +125,13 @@ początku streama pewniejszy jest wybór 1080p lub 1440p.
 Nic nie jest „w 100% bezpieczne” i Dzwonek też tego nie obiecuje. Zabezpieczenia:
 
 - Głos, obraz, pliki i czat w rozmowie są szyfrowane od przeglądarki do przeglądarki (wbudowane w WebRTC).
-- Link zawiera losowy klucz 256-bitowy po znaku `#`. Przeglądarka nie wysyła tej części do serwera strony.
-- Wiadomości w skrzynkach są szyfrowane AES-256-GCM kluczem z linku. Skrzynki nie widzą imion, adresów IP ani treści.
+- Każdy kanał ma losowy klucz 256-bitowy. PIN nim nie jest, służy tylko do jego przekazania.
+- Klucz przekazuje osoba, która już jest na kanale, w wymianie zależnej od PIN-u (CPace na krzywej P-256). Kto podsłuchuje
+  skrzynki, nie może z nagrania sprawdzić, jaki był PIN. Może tylko zgadywać na żywo.
+- Każda osoba na kanale odpowiada najwyżej na 10 prób naraz, a potem na 6 na minutę.
+- Wiadomości w skrzynkach są szyfrowane AES-256-GCM kluczem kanału. Skrzynki nie widzą imion, adresów IP ani treści.
 - Kopie i odtworzone wiadomości są odrzucane.
-- **Kod bezpieczeństwa** (6 cyfr) pozwala wykryć podsłuch pośrednika, który zdobył link. Każda para osób ma własny kod.
+- **Kod bezpieczeństwa** (6 cyfr) pozwala wykryć podsłuch pośrednika, który zdobył PIN. Każda para osób ma własny kod.
   Przeczytajcie go sobie na głos. Ten sam kod po obu stronach oznacza, że łączycie się bezpośrednio ze sobą. Mikrofon jest podłączany dopiero po jego pokazaniu.
 - Mikrofon włącza się dopiero po kliknięciu **Zadzwoń**, **Odbierz**, **Dołącz** lub sprawdzania mikrofonu. Wyjątek: gdy
   otworzysz ustawienia, a przeglądarka nie ma jeszcze zgody, włącza się na chwilę, żeby pokazać listę urządzeń.
@@ -131,10 +139,12 @@ Nic nie jest „w 100% bezpieczne” i Dzwonek też tego nie obiecuje. Zabezpiec
 
 Czego to nie zabezpiecza:
 
-- **Kto ma link, może wejść na kanał, także do trwającej rozmowy**, pisać i czytać czat. Widać go na liście, a o wejściu
-  do rozmowy informuje dźwięk i napis. Może też odczytać wiadomości czatu nagrane ze skrzynek. Gdy
-  link wycieknie, otwórz stronę bez części po `#`, a dostaniesz nowy kanał.
-- Kto ma dostęp do Twojej przeglądarki i linku (np. w jej historii), odczyta historię czatu. Przycisk **Wyczyść** ją usuwa.
+- **Kto zna albo zgadnie PIN, może wejść na kanał, także do trwającej rozmowy**, pisać i czytać czat. W zwykłej aplikacji
+  widać go na liście, a o wejściu do rozmowy informuje dźwięk i napis. Ktoś z przerobionym programem mógłby czytać czat
+  idący przez skrzynki po cichu. PIN z 4 cyfr da się zgadnąć w kilkanaście godzin ciągłych prób, a z 6 cyfr w miesiące.
+- Kto raz był na kanale, ma jego klucz. Żeby go odciąć, utwórz kanał z nowym PIN-em.
+- Ktoś może zalać wejście próbami i utrudnić dołączanie. Nie wejdzie w ten sposób na kanał.
+- Klucze i PIN-y ostatnich kanałów są zapisane w Twojej przeglądarce. Kto ma do niej dostęp, odczyta historię czatu. Przycisk **Wyczyść** ją usuwa.
 - Rozmówcy mogą poznać nawzajem swoje adresy IP, bo łączą się bezpośrednio.
 - Trzeba ufać kontu GitHub, z którego pochodzi strona, oraz przeglądarkom i komputerom wszystkich osób.
 - Operator skrzynki widzi adres IP łączącego się, godziny i wielkość zaszyfrowanych wiadomości.
@@ -156,6 +166,7 @@ Czego to nie zabezpiecza:
 | --- | --- |
 | `index.html`, `style.css` | wygląd strony |
 | `app.js` | obecność, dzwonienie, rozmowa, stream, kamera, okno ustawień |
+| `door.js` | wejście na kanał po PIN-ie |
 | `link.js` | jedno bezpośrednie połączenie z jedną osobą i jej kod bezpieczeństwa |
 | `files.js` | wysyłanie i odbieranie plików |
 | `volume.js` | pasek głośności |

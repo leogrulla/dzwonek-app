@@ -46,11 +46,19 @@
   <form id="start">
     <div class="start-box">
       <p class="brand"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg> Dzwonek</p>
-      <h1>Dołącz do kanału</h1>
-      <p class="dim">Prywatny kanał dla Ciebie i znajomych: głos, ekran, kamera i czat.</p>
+      <h1>Wejdź na kanał</h1>
+      <p class="dim">Jedna osoba wymyśla PIN i tworzy kanał. Reszta wpisuje ten sam PIN i dołącza.</p>
       <label for="name">Twoje imię</label>
       <input id="name" maxlength="30" autocomplete="given-name" required>
-      <button class="primary" type="submit">Wejdź</button>
+      <label for="pin">PIN kanału (od 4 do 12 cyfr)</label>
+      <input id="pin" inputmode="numeric" maxlength="12" autocomplete="off" aria-describedby="pin-hint">
+      <p id="pin-hint" class="dim small">Im dłuższy PIN, tym trudniej go zgadnąć obcym.</p>
+      <div class="start-buttons">
+        <button id="create" class="primary" type="submit" value="create">Utwórz kanał</button>
+        <button id="join" type="submit" value="join">Dołącz do kanału</button>
+      </div>
+      <button id="back" type="submit" value="back" hidden></button>
+      <p id="start-status" class="small" role="status"></p>
       <p id="unsupported" class="error" hidden></p>
     </div>
   </form>
@@ -70,8 +78,9 @@
       <ul id="members">
         <li id="member-me"><span class="avatar" data-avatar="me"></span><span class="member-name"><b data-name="me"></b><small id="me-note"></small></span><span class="flags" data-flags="me"></span></li>
       </ul>
-      <button class="wide" type="button" data-copy><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg> Kopiuj link</button>
-      <p class="dim small">Kto ma link, może tu wejść. Wysyłaj go tylko prywatnie.</p>
+      <p class="pin-line">PIN kanału <b data-pin></b></p>
+      <button class="wide" type="button" data-copy><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg> Kopiuj zaproszenie</button>
+      <p class="dim small">Kto zna PIN, może tu wejść. Podawaj go tylko znajomym.</p>
     </aside>
 
     <main>
@@ -81,7 +90,7 @@
         <p id="lobby-hint"></p>
         <div class="row">
           <button id="call" class="primary big" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg> <span id="call-label">Zadzwoń</span></button>
-          <button id="copy" class="big" type="button" data-copy><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg> Kopiuj link</button>
+          <button id="copy" class="big" type="button" data-copy><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg> Kopiuj zaproszenie</button>
         </div>
       </section>
 

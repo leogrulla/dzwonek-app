@@ -23,6 +23,7 @@ ARGS = [
     "--autoplay-policy=no-user-gesture-required",
     "--disable-features=WebRtcHideLocalIpsWithMdns",
 ]
+PIN = "48213579"
 # Sztuczny ekran 4K: ruchomy obraz o wymiarach 3840x2160 zamiast okna wyboru ekranu.
 FAKE_SCREEN = """
 if (navigator.mediaDevices) navigator.mediaDevices.getDisplayMedia = async (options) => {
@@ -139,7 +140,7 @@ def crowd(site, broker):
     """Otwiera kanał dla podanych osób, każdej w osobnej przeglądarce."""
     errors, browsers = [], []
     with sync_playwright() as playwright:
-        def open_channel(*names, link=None):
+        def open_channel(*names, join=False):
             pages = []
             for name in names:
                 browsers.append(playwright.chromium.launch(channel="chrome", args=ARGS + broker.chrome_args()))
@@ -152,10 +153,11 @@ def crowd(site, broker):
                     "const P = RTCPeerConnection; window.pcs = []; window.RTCPeerConnection = class extends P "
                     "{ constructor(...a) { super(...a); window.pc = this; pcs.push(this); } };"
                 )
-                page.goto(link or f"http://localhost:{site}/")
-                link = link or page.url
+                page.goto(f"http://localhost:{site}/")
                 page.fill("#name", name)
-                page.click("text=Wejdź")
+                page.fill("#pin", PIN)
+                page.click("#join" if join or pages else "#create")
+                expect(page.locator("body")).not_to_have_attribute("data-phase", "start", timeout=20_000)
                 pages.append(page)
             return pages
 
@@ -255,7 +257,7 @@ def test_friend_reloads_page_during_call(pair):
     leo, ziomek = pair
     connect(leo, ziomek)
     ziomek.reload()
-    ziomek.click("text=Wejdź")
+    ziomek.click("#back")
     for page in pair:
         expect(page.locator("#call")).to_be_enabled(timeout=15_000)
     connect(leo, ziomek)
@@ -301,7 +303,7 @@ def test_group_call_with_late_joiner(crowd):
     ala.press("#message", "Enter")
     for page in (leo, ziomek):
         expect(page.locator("#messages .text")).to_have_text("siema wszystkim")
-    [ola] = crowd("Ola", link=leo.url)
+    [ola] = crowd("Ola", join=True)
     expect(ola.locator("#peer-status")).to_have_text("Trwa rozmowa", timeout=10_000)
     expect(ola.locator("#messages .text")).to_have_text("siema wszystkim", timeout=10_000)
     ola.click("#call")
@@ -360,9 +362,9 @@ def test_sounds_reach_others(pair):
 def test_mailbox_sees_only_ciphertext(pair, broker):
     leo, ziomek = pair
     connect(leo, ziomek)
-    secret = leo.url.split("#")[1].encode()
+    secret = leo.evaluate("JSON.parse(sessionStorage.kanal)[1]").encode()
     everything = b"".join(broker.log)
-    for word in (secret, b"Ziomek", b"fingerprint", b"candidate", b"127.0.0.1"):
+    for word in (secret, PIN.encode(), b"Ziomek", b"fingerprint", b"candidate", b"127.0.0.1"):
         assert word not in everything
 
 
@@ -376,7 +378,7 @@ def test_no_sound_without_security_code(pair):
         page.route("**/link.js", lambda route: route.fulfill(
             body=source.replace('this.on.send("reveal"', 'void ("reveal"'), content_type="text/javascript"))
         page.reload()
-        page.click("text=Wejdź")
+        page.click("#back")
     for page in pair:
         expect(page.locator("#members li")).to_have_count(2, timeout=15_000)
     leo.click("#call:enabled")
@@ -473,7 +475,7 @@ def test_chat_before_and_during_call(pair, broker):
     leo.click("#emoji button:has-text('👍')")
     expect(ziomek.locator(".reactions button")).to_have_text("👍 1")
     ziomek.reload()
-    ziomek.click("text=Wejdź")
+    ziomek.click("#back")
     expect(ziomek.locator("#messages .text")).to_have_count(2)
     assert sent
 
@@ -487,7 +489,7 @@ def test_message_waits_for_absent_friend(pair):
     leo.press("#message", "Enter")
     expect(leo.locator(".pending")).to_have_count(1)
     ziomek.goto(link)
-    ziomek.click("text=Wejdź")
+    ziomek.click("#back")
     expect(ziomek.locator("#messages .text")).to_have_text("odezwij się", timeout=15_000)
     expect(leo.locator(".pending")).to_have_count(0)
 
@@ -638,7 +640,7 @@ def test_chosen_devices_are_really_used(pair):
     # Po powrocie na stronę wybór dalej obowiązuje, także gdy przeglądarka zmieni identyfikator urządzenia.
     leo.evaluate("() => { const s = JSON.parse(localStorage.dzwonek); s.micId = 'stary-numer'; localStorage.dzwonek = JSON.stringify(s); }")
     leo.reload()
-    leo.click("text=Wejdź")
+    leo.click("#back")
     expect(leo.locator("#call")).to_be_enabled(timeout=15_000)
     connect(leo, ziomek)
     assert leo.evaluate(MIC) == "Fake Audio Input 1"
@@ -716,3 +718,53 @@ def test_viewer_does_not_hear_himself_in_the_stream(pair):
     voices, game = ziomek.evaluate(LISTEN)
     print("bez czyszczenia", voices, "gra", game)
     assert voices > game - 20
+
+
+def test_pin_entry(crowd, site):
+    [leo] = crowd("Leo")
+    page = leo.context.browser.new_context(permissions=["microphone"]).new_page()
+    page.goto(f"http://localhost:{site}/")
+    page.fill("#name", "Obcy")
+    for pin, button, answer in (("12", "#join", "od 4 do 12 cyfr"), ("99999", "#join", "Nie ma teraz kanału"), (PIN, "#create", "już istnieje")):
+        page.fill("#pin", pin)
+        page.click(button)
+        expect(page.locator("#start-status")).to_contain_text(answer, timeout=20_000)
+        expect(page.locator("#members li")).to_have_count(1)
+    page.click("#join")  # dobry PIN
+    expect(page.locator("#members li")).to_have_count(2, timeout=20_000)
+    expect(leo.locator("#members li")).to_have_count(2, timeout=20_000)
+    assert "#" not in page.url
+
+
+def test_two_people_create_the_same_pin_at_once(crowd, site):
+    [other] = crowd("Inny")
+    pages = [other.context.browser.new_context(permissions=["microphone"]).new_page() for _ in range(2)]
+    for page in pages:
+        page.goto(f"http://localhost:{site}/")
+        page.fill("#name", "Leo")
+        page.fill("#pin", "777777")
+    for page in pages:
+        page.click("#create")
+    for page in pages:  # wygrywa dokładnie jedna, a druga dostaje podpowiedź
+        page.wait_for_selector("body[data-phase=lobby], #start-status:has-text('istnieje')")
+    inside = [page.get_attribute("body", "data-phase") == "lobby" for page in pages]
+    assert sorted(inside) == [False, True]
+
+
+def test_pin_guessing_is_limited(crowd, site):
+    """Kto zgaduje PIN, dostaje tylko kilka odpowiedzi, a z samego podsłuchu nie sprawdzi żadnego."""
+    [leo] = crowd("Leo")
+    page = leo.context.browser.new_context().new_page()
+    page.goto(f"http://localhost:{site}/")
+    answers = page.evaluate("""async () => {
+      const { Mailbox } = await import('./mqtt.js'); const { randomId } = await import('./crypto.js');
+      const key = async () => { const k = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+        return (await crypto.subtle.exportKey('jwk', k.publicKey)).x; };
+      const got = new Set(); let box;
+      await new Promise((done) => { box = new Mailbox('wss://broker.emqx.io:8084/mqtt', 'dzwonek/v3/wejscie', 'zgaduje', { onOpen: done, onState() {}, onMessage(text) { try { const m = JSON.parse(text); if (m.to) got.add(m.to); } catch {} } }); });
+      for (let i = 0; i < 40; i++) box.publish(JSON.stringify({ id: randomId(), x: await key(), create: false, round: 5 }));
+      for (let i = 0; i < 20 && !got.size; i++) await new Promise((done) => setTimeout(done, 1000)); // obciążony komputer
+      await new Promise((done) => setTimeout(done, 3000));
+      return got.size;
+    }""")
+    assert 5 <= answers <= 11
