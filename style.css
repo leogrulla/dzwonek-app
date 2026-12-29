@@ -52,12 +52,6 @@ input[type="range"], input[type="checkbox"] { accent-color: var(--accent); }
 #start { display: none; height: 100%; place-items: center; padding: 1rem; background: var(--strong); }
 .start-box { display: grid; gap: .9rem; width: min(100%, 380px); padding: 2rem; border-radius: 14px; background: var(--ground); box-shadow: 10px 10px 0 var(--sky); }
 .start-box .brand { margin-bottom: .6rem; }
-#pin { font-size: 1.3rem; font-weight: 700; letter-spacing: .18em; }
-.start-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; }
-.start-buttons button { min-height: 46px; padding: 0 .4rem; }
-#start-status:empty { display: none; }
-.pin-line { display: flex; align-items: baseline; justify-content: space-between; padding: 0 .4rem; color: var(--dim); }
-.pin-line b { color: var(--text); font-size: 1.15rem; letter-spacing: .08em; }
 body[data-phase="start"] #start { display: grid; }
 body[data-phase="start"] #app { display: none; }
 

@@ -18,7 +18,7 @@ export const randomId = (size = 16) => toBase64Url(crypto.getRandomValues(new Ui
 
 export const isSecret = (text) => /^[A-Za-z0-9_-]{43}$/.test(text);
 
-// Z tajnego klucza kanału powstają dwie niezależne wartości: jawny numer pokoju i tajny klucz.
+// Z sekretu w linku powstają dwie niezależne wartości: jawny numer pokoju i tajny klucz.
 export async function openRoom(secret) {
   const base = await crypto.subtle.importKey("raw", fromBase64Url(secret), "HKDF", false, ["deriveBits", "deriveKey"]);
   const hkdf = (info) => ({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: encoder.encode(info) });
@@ -42,7 +42,7 @@ export async function openRoom(secret) {
   };
 }
 
-export async function digest(...parts) {
+async function digest(...parts) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify(parts))));
 }
 

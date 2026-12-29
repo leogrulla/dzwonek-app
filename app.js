@@ -1,8 +1,7 @@
 import { createChat } from "./chat.js";
 import { cleanSound } from "./cleaner.js";
-import { openRoom, randomId } from "./crypto.js";
+import { isSecret, openRoom, randomId } from "./crypto.js";
 import { chooseDevice, defaultLabel, findDevice, listDevices, namesHidden, openInput } from "./devices.js";
-import { createDoor } from "./door.js";
 import { MAX_FILE, canReceive, dropIncoming, fileConfirmed, onFileData, sendFiles } from "./files.js";
 import { Link } from "./link.js";
 import { Mailbox } from "./mqtt.js";
@@ -24,9 +23,7 @@ const MAILBOXES = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:88
 const STREAM_MEGABITS = { 720: [6, 12], 1080: [12, 25], 1440: [24, 45], 2160: [45, 80] };
 
 const me = { sid: randomId(), tab: tabId(), voice: null, muted: false, deaf: false, camera: false, screen: false, streamSound: false };
-let room; // klucz i numer kanału
-let pin = "";
-let door; // wejście na kanał po PIN-ie
+let room; // klucz i numer kanału z linku
 let mailboxes = [];
 let farewell; // gotowe, zaszyfrowane pożegnanie: przy zamykaniu karty nie ma już czasu szyfrować
 let sequence = 0;
@@ -72,7 +69,6 @@ function refresh() {
   $("me-note").textContent = me.screen ? "Streamuje" : voice ? "W rozmowie" : "Online";
   $("member-me").classList.toggle("streaming", me.screen);
   for (const peer of peers.values()) refreshPeer(peer);
-  for (const node of document.querySelectorAll("[data-pin]")) node.textContent = pin;
   $("member-count").textContent = peers.size + 1;
 
   const online = everyone();
@@ -82,7 +78,7 @@ function refresh() {
     paintFaces($("lobby-faces"), shown.length ? shown : [settings]);
     $("lobby").classList.toggle("alone", !shown.length);
     $("peer-status").textContent = talking.length ? "Trwa rozmowa" : !online.length ? "Czekam na znajomych" : online.length === 1 ? `${online[0].name} jest na miejscu` : `${online.length} ${plural(online.length, "osoba", "osoby", "osób")} na miejscu`;
-    $("lobby-hint").textContent = talking.length ? `W środku: ${listed(talking.map(({ name }) => name))}.` : online.length ? "Zadzwoń albo napisz na czacie." : `Podaj im PIN: ${pin}. Gdy go wpiszą, pojawią się tutaj.`;
+    $("lobby-hint").textContent = talking.length ? `W środku: ${listed(talking.map(({ name }) => name))}.` : online.length ? "Zadzwoń albo napisz na czacie." : "Wyślij im link. Gdy go otworzą, pojawią się tutaj.";
     $("call-label").textContent = talking.length ? "Dołącz" : "Zadzwoń";
     $("call").disabled = !online.length;
   }
@@ -357,7 +353,6 @@ function onHello(message) {
   stopRingingIfOver();
   if (!changed) return;
   matchLinks();
-  ringIfEmpty();
   refresh();
   chat.render();
 }
@@ -470,7 +465,7 @@ async function devicesChanged() {
 async function enterVoice() {
   if (voice || !peers.size) return;
   const calling = !talkers().length;
-  const current = (voice = { phase: calling ? "outgoing" : "active", timers: {}, watching: null, declined: new Set(), answered: Boolean(ringing) && !calling });
+  const current = (voice = { phase: calling ? "outgoing" : "active", timers: {}, watching: null, declined: new Set() });
   stopRingingFor();
   refresh();
   if (!calling) $("call-state").textContent = "Czekam na mikrofon…";
@@ -479,22 +474,16 @@ async function enterVoice() {
   } catch (error) {
     return leave(error.message);
   }
+  if (!talkers().length && !calling) return leave("Rozmowa już się skończyła.");
   me.voice = randomId(); // dopiero teraz inni mogą się z nami łączyć
   hello();
+  if (calling && !talkers().length) {
+    current.rang = everyone().map(({ sid }) => sid);
+    for (const sid of current.rang) send("ring", {}, sid);
+    ring("outgoing");
+    current.timers.ring = setTimeout(() => leave("Nikt nie odebrał."), RING_SECONDS * 1000);
+  }
   matchLinks();
-  ringIfEmpty();
-}
-
-// Dzwonimy, gdy nikogo nie ma w rozmowie. Także wtedy, gdy ta, do której dołączamy, właśnie się skończyła.
-function ringIfEmpty() {
-  if (!me.voice || voice.since || voice.rang || talkers().length || linked().length) return;
-  if (voice.answered) return leave("Rozmowa już się skończyła.");
-  voice.phase = "outgoing";
-  voice.rang = everyone().map(({ sid }) => sid);
-  for (const sid of voice.rang) send("ring", {}, sid);
-  ring("outgoing");
-  voice.timers.ring = setTimeout(() => leave("Nikt nie odebrał."), RING_SECONDS * 1000);
-  refresh();
 }
 
 function onRing(peer, seq) {
@@ -630,8 +619,6 @@ function onLinkClosed(peer, link, reason) {
   if (reason === "left") peer.voice = null;
   else peer.retryAt = Date.now() + RETRY_SECONDS * 1000;
   if (!voice) return;
-  // Dołączaliśmy do rozmowy, która właśnie się skończyła, więc zamiast tego dzwonimy.
-  if (reason === "left" && !link.since && !voice.since && !voice.rang && !voice.answered && !talkers().length && peers.size) return ringIfEmpty();
   if (!linked().length) return leave(problems[reason] ?? "Rozmowa zakończona.");
   if (link.since) effect("leave");
   toast(problems[reason] ? `${peer.name}: ${problems[reason]}` : `${peer.name} wychodzi z rozmowy.`);
@@ -1225,74 +1212,23 @@ function stopTalking() {
 
 /* ---------- start ---------- */
 
-const PAGE = location.origin + location.pathname;
-
-async function copyInvitation() {
-  const text = `Wejdź na ${PAGE}, wpisz PIN ${pin} i kliknij „Dołącz do kanału”.`;
+async function copyLink() {
   try {
-    await navigator.clipboard.writeText(text);
-    toast("Zaproszenie skopiowane.");
+    await navigator.clipboard.writeText(location.href);
+    toast("Link skopiowany.");
   } catch {
-    prompt("Skopiuj zaproszenie:", text);
+    prompt("Skopiuj link:", location.href);
   }
-}
-
-// Klucze ostatnich kanałów: ten sam PIN prowadzi wtedy do tego samego kanału i jego czatu.
-function savedChannels() {
-  try {
-    const saved = JSON.parse(localStorage.getItem("dzwonek-kanaly") ?? "[]");
-    return Array.isArray(saved) ? saved : [];
-  } catch { return []; }
-}
-
-function rememberChannel(secret) {
-  try {
-    localStorage.setItem("dzwonek-kanaly", JSON.stringify([...savedChannels().filter(([other]) => other !== pin), [pin, secret]].slice(-10)));
-    sessionStorage.setItem("kanal", JSON.stringify([pin, secret]));
-  } catch { /* tryb prywatny */ }
-}
-
-// Kanał otwarty w tej karcie przed odświeżeniem.
-function lastChannel() {
-  try { return JSON.parse(sessionStorage.getItem("kanal")); } catch { return null; }
-}
-
-function startStatus(text, busy) {
-  $("start-status").textContent = text;
-  $("start-status").classList.toggle("error", !busy);
-  for (const button of $("start").querySelectorAll("button")) button.disabled = busy;
 }
 
 async function enter(event) {
   event.preventDefault();
   const name = $("name").value.trim();
-  const way = event.submitter?.value ?? "join";
-  if (!name || room || $("create").disabled) return;
-  const typed = $("pin").value.trim();
-  if (way !== "back" && !/^\d{4,12}$/.test(typed)) return startStatus("PIN to od 4 do 12 cyfr.", false);
+  if (!name || room) return;
   save({ name });
   unlock(); // kliknięcie pozwala przeglądarce odtwarzać dzwonek
-  startStatus({ create: "Sprawdzam, czy PIN jest wolny…", join: "Szukam kanału…", back: "Wracam…" }[way], true);
-  try {
-    let secret;
-    door ??= createDoor(MAILBOXES);
-    if (way === "back") [pin, secret] = lastChannel();
-    else {
-      pin = typed;
-      const mine = way === "create" ? savedChannels().find(([other]) => other === pin)?.[1] ?? randomId(32) : null;
-      const found = await door.ask(pin, mine);
-      if (way === "create" && found) return startStatus("Kanał z tym PIN-em już istnieje. Kliknij „Dołącz do kanału” albo wybierz inny PIN.", false);
-      if (way === "join" && !found) return startStatus("Nie ma teraz kanału z tym PIN-em. Sprawdź PIN albo utwórz kanał.", false);
-      secret = found ?? mine;
-    }
-    const opened = await openRoom(secret);
-    await door.guard(pin, secret, () => [...peers.keys()].filter((sid) => sid < me.sid).length);
-    rememberChannel(secret);
-    await chat.open(opened);
-    room = opened;
-  } catch (error) {
-    return startStatus(error.message, false);
-  }
+  room = await openRoom(location.hash.slice(1));
+  await chat.open(room);
   openChat(settings.chatOpen && innerWidth > 760);
   useSpeaker();
   refresh();
@@ -1304,19 +1240,15 @@ async function enter(event) {
 }
 
 function start() {
-  if (location.hash) history.replaceState(null, "", PAGE); // dawny link z kluczem
+  if (!isSecret(location.hash.slice(1))) history.replaceState(null, "", `#${randomId(32)}`);
+  addEventListener("hashchange", () => location.reload());
   if (window.top !== window || !window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection || !HTMLElement.prototype.showPopover) {
     $("unsupported").textContent = "Ta przeglądarka albo adres nie pozwala na rozmowy. Użyj aktualnego Chrome, Edge, Firefoksa lub Safari i adresu https.";
     $("unsupported").hidden = false;
-    for (const button of $("start").querySelectorAll("button")) button.disabled = true;
+    $("start").querySelector("button").disabled = true;
     return;
   }
   $("name").value = settings.name;
-  const last = lastChannel();
-  if (last) {
-    $("back").hidden = false;
-    $("back").textContent = `Wróć na kanał ${last[0]}`;
-  }
   if (!navigator.mediaDevices.getDisplayMedia) {
     $("share").disabled = true;
     $("share").title = "Ekran można udostępniać tylko z komputera";
@@ -1335,7 +1267,7 @@ function start() {
     "talk-key": () => { choosingKey = true; $("talk-key").textContent = "Naciśnij klawisz…"; },
   };
   for (const [id, action] of Object.entries(clicks)) $(id).addEventListener("click", action);
-  for (const node of document.querySelectorAll("[data-copy]")) node.addEventListener("click", copyInvitation);
+  for (const node of document.querySelectorAll("[data-copy]")) node.addEventListener("click", copyLink);
   $("start").addEventListener("submit", enter);
   $("share-dialog").addEventListener("change", changeStream);
   $("settings").addEventListener("change", changeSetting);

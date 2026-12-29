@@ -66,7 +66,7 @@ export function createChat({ people, findPerson, deliver, filesReady, onFiles, o
   let typingSent = 0;
   const typing = new Map(); // numer osoby -> { name, timer }
 
-  /* ---------- zapis zaszyfrowany kluczem kanału ---------- */
+  /* ---------- zapis zaszyfrowany kluczem z linku ---------- */
 
   let saving = Promise.resolve();
   let queued = false;
