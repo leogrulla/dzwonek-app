@@ -6,7 +6,7 @@ const DEFAULTS = {
   person: randomId(), // stały numer osoby: po nim rozpoznajemy autora wiadomości i pamiętamy głośność
   // Losowe na start, żeby dwie osoby zwykle się różniły. Awatar -1 to własny obrazek zapisany w `image`.
   color: Math.floor(Math.random() * 8), avatar: Math.floor(Math.random() * 8), image: "", imageId: "",
-  micId: "", speakerId: "", cameraId: "",
+  micId: "", speakerId: "", cameraId: "", labels: {},
   echo: true, noise: true, gain: true,
   pushToTalk: false, talkKey: "Backquote",
   sounds: true, volumes: {}, streamVolume: 100,

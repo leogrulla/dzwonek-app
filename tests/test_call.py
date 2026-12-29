@@ -612,3 +612,107 @@ def test_own_avatar_reaches_the_friend(pair):
     leo.set_input_files("#avatar-file", {"name": "ja.png", "mimeType": "image/png", "buffer": ziomek.screenshot()})
     expect(ziomek.locator("#members li:not(#member-me) img")).to_have_attribute("src", re.compile("^data:image/jpeg"), timeout=10_000)
     expect(leo.locator("#avatars button")).to_have_count(9)
+
+
+MIC = "() => pcs.at(-1).getSenders()[0].track.label"
+
+
+def test_chosen_devices_are_really_used(pair):
+    leo, ziomek = pair
+    leo.evaluate("""() => { window.sinks = []; const real = HTMLMediaElement.prototype.setSinkId;
+      HTMLMediaElement.prototype.setSinkId = function (id) { sinks.push(id); return real.call(this, id); }; }""")
+    connect(leo, ziomek)
+    assert leo.evaluate(MIC) == "Fake Default Audio Input"
+    leo.click("#open-settings")
+    expect(leo.locator("#mic-used")).to_have_text("Teraz działa: Fake Default Audio Input")
+    for name in ("Fake Audio Input 2", "Fake Audio Input 1"):
+        leo.select_option("#set-micId", label=name)
+        expect(leo.locator("#mic-used")).to_have_text(f"Teraz działa: {name}")
+        leo.wait_for_function(f"({MIC})() === '{name}'")
+    leo.evaluate("sinks.length = 0")
+    leo.select_option("#set-speakerId", label="Fake Audio Output 2")
+    leo.wait_for_timeout(500)
+    chosen = leo.input_value("#set-speakerId")
+    used = leo.evaluate("async () => [(await import('./sounds.js')).context.sinkId, ...sinks]")
+    assert chosen and len(used) >= 3 and set(used) == {chosen}  # Web Audio, dźwięk streama i głos kolegi
+    # Po powrocie na stronę wybór dalej obowiązuje, także gdy przeglądarka zmieni identyfikator urządzenia.
+    leo.evaluate("() => { const s = JSON.parse(localStorage.dzwonek); s.micId = 'stary-numer'; localStorage.dzwonek = JSON.stringify(s); }")
+    leo.reload()
+    leo.click("text=Wejdź")
+    expect(leo.locator("#call")).to_be_enabled(timeout=15_000)
+    connect(leo, ziomek)
+    assert leo.evaluate(MIC) == "Fake Audio Input 1"
+
+
+def test_missing_microphone_falls_back_and_says_so(pair):
+    leo, ziomek = pair
+    leo.evaluate("""async () => { const { save } = await import('./settings.js'); save({ micId: 'nie-ma', labels: { micId: 'Stary mikrofon' } }); }""")
+    leo.click("#open-settings")
+    expect(leo.locator("#set-micId option:checked")).to_have_text("Stary mikrofon (niepodłączone)")
+    leo.click("#settings >> text=Gotowe")
+    connect(leo, ziomek)
+    assert leo.evaluate(MIC) == "Fake Default Audio Input"
+    assert "Stary mikrofon" in leo.inner_text("#toast")
+
+
+# Udaje dźwięk całego komputera: wszystko, co gra strona, spóźnione o 45 ms, a do tego „gra” z własnym tonem 3 kHz.
+SYSTEM_SOUND = """() => {
+  const { context, speaker } = window.sounds;
+  const real = navigator.mediaDevices.getDisplayMedia;
+  noStreamSound = true;
+  navigator.mediaDevices.getDisplayMedia = async (options) => {
+    const stream = await real(options);
+    const late = context.createDelay(1), game = context.createOscillator(), quiet = context.createGain(), out = context.createMediaStreamDestination();
+    window.late = late;
+    late.delayTime.value = 0.045; game.frequency.value = 3000; quiet.gain.value = 0.01;
+    speaker.connect(late).connect(out); game.connect(quiet).connect(out); game.start();
+    stream.addTrack(out.stream.getAudioTracks()[0]);
+    return stream;
+  };
+}"""
+# Poziomy w dźwięku streama u widza: [głosy znajomych i sygnały poniżej 2,5 kHz, gra], najgłośniejsza chwila z pięciu sekund.
+LISTEN = """async () => {
+  const { context } = await import('./sounds.js');
+  const track = pcs.at(-1).getTransceivers()[2].receiver.track;
+  const look = context.createAnalyser(); look.fftSize = 4096; look.smoothingTimeConstant = 0;
+  context.createMediaStreamSource(new MediaStream([track])).connect(look);
+  const levels = new Float32Array(look.frequencyBinCount), at = (hertz) => Math.round(hertz / context.sampleRate * look.fftSize);
+  let voices = -200, game = -200;
+  await new Promise((done) => setTimeout(done, 300));
+  for (let i = 0; i < 100; i++) {
+    await new Promise((done) => setTimeout(done, 50));
+    look.getFloatFrequencyData(levels);
+    voices = Math.max(voices, ...levels.slice(at(200), at(2500)));
+    game = Math.max(game, ...levels.slice(at(2900), at(3100)));
+  }
+  return [voices, game];
+}"""
+
+
+def test_viewer_does_not_hear_himself_in_the_stream(pair):
+    leo, ziomek = pair
+    leo.evaluate("async () => { window.sounds = await import('./sounds.js'); }")
+    connect(leo, ziomek)
+    leo.evaluate(SYSTEM_SOUND)
+    share(leo, fps="15", resolution="720")
+    expect(ziomek.locator("#stream-volume input")).to_be_visible(timeout=15_000)
+    voices, game = ziomek.evaluate(LISTEN)
+    print("głos w streamie", voices, "gra", game)
+    assert game > -55 and voices < game - 30
+    # Komputer się zaciął i opóźnienie przeskoczyło: czyszczenie ma je znaleźć od nowa.
+    leo.evaluate("late.delayTime.value = 0.065")
+    ziomek.wait_for_timeout(2500)
+    voices, game = ziomek.evaluate(LISTEN)
+    print("po przeskoku", voices, "gra", game)
+    assert game > -55 and voices < game - 30
+    # Bez czyszczenia ten sam pomiar musi wykryć głos, inaczej test niczego by nie dowodził.
+    leo.click("#share")
+    leo.click("#share-stop")
+    leo.evaluate("""async () => { AudioWorkletNode.prototype.connect = function (out) { return window.raw.connect(out); };
+      const make = AudioContext.prototype.createMediaStreamSource;
+      AudioContext.prototype.createMediaStreamSource = function (s) { return (window.raw = make.call(this, s)); }; }""")
+    share(leo, fps="15", resolution="720")
+    expect(ziomek.locator("#stream-volume input")).to_be_visible(timeout=15_000)
+    voices, game = ziomek.evaluate(LISTEN)
+    print("bez czyszczenia", voices, "gra", game)
+    assert voices > game - 20

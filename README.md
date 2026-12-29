@@ -28,7 +28,9 @@ otwartą stronę, żeby słyszeć dzwonek.
 - **Naciśnij i mów** z wybranym klawiszem. Działa tylko, gdy karta z Dzwonkiem jest aktywna.
 - Jasnoniebieska ramka pokazuje, kto mówi. Widać też czas rozmowy, opóźnienie oraz to, że znajomy jest wyciszony lub ogłuszony.
 - Tłumienie szumów, usuwanie echa i automatyczna głośność mikrofonu, każde do wyłączenia.
-- Wybór mikrofonu, głośnika i kamery, także w trakcie rozmowy, oraz sprawdzenie mikrofonu.
+- Wybór mikrofonu, głośnika i kamery, także w trakcie rozmowy, oraz sprawdzenie mikrofonu i głośnika. Pod listą widać,
+  który mikrofon naprawdę działa. „Domyślne” oznacza urządzenie domyślne w systemie.
+- Gdy wybrane urządzenie jest odłączone, Dzwonek mówi o tym i używa domyślnego. Po ponownym podłączeniu do niego wraca.
 - Po chwilowej utracie sieci rozmowa próbuje się wznowić przez 30 sekund.
 
 ### Stream ekranu
@@ -68,8 +70,9 @@ otwartą stronę, żeby słyszeć dzwonek.
 ## Dźwięk streama: co zaznaczyć
 
 - Windows, aktualny Chrome lub Edge: w oknie wyboru ekranu włącz przełącznik udostępniania dźwięku.
-- Dźwięk całego komputera jest dostępny tylko w przeglądarkach, które umieją wyciąć z niego głos rozmówcy. W pozostałych
-  można przekazać dźwięk karty, bo inaczej znajomy słyszałby sam siebie.
+- Razem z dźwiękiem okna lub całego komputera przeglądarka nagrywa też głosy z rozmowy. Dzwonek odejmuje je od streama, żeby
+  znajomi nie słyszeli samych siebie. Na starcie streama gra przez pół sekundy bardzo cichy szum, którym mierzy opóźnienie.
+- Dźwięk pojedynczej karty nie zawiera głosów, więc idzie bez zmian.
 
 ## Ile osób
 
@@ -122,7 +125,8 @@ Nic nie jest „w 100% bezpieczne” i Dzwonek też tego nie obiecuje. Zabezpiec
 - Kopie i odtworzone wiadomości są odrzucane.
 - **Kod bezpieczeństwa** (6 cyfr) pozwala wykryć podsłuch pośrednika, który zdobył link. Każda para osób ma własny kod.
   Przeczytajcie go sobie na głos. Ten sam kod po obu stronach oznacza, że łączycie się bezpośrednio ze sobą. Mikrofon jest podłączany dopiero po jego pokazaniu.
-- Mikrofon włącza się dopiero po kliknięciu **Zadzwoń**, **Odbierz** lub sprawdzania mikrofonu.
+- Mikrofon włącza się dopiero po kliknięciu **Zadzwoń**, **Odbierz**, **Dołącz** lub sprawdzania mikrofonu. Wyjątek: gdy
+  otworzysz ustawienia, a przeglądarka nie ma jeszcze zgody, włącza się na chwilę, żeby pokazać listę urządzeń.
 - Strona nie ma zewnętrznych bibliotek, reklam ani statystyk. Content-Security-Policy blokuje obcy kod.
 
 Czego to nie zabezpiecza:
@@ -155,6 +159,8 @@ Czego to nie zabezpiecza:
 | `link.js` | jedno bezpośrednie połączenie z jedną osobą i jej kod bezpieczeństwa |
 | `files.js` | wysyłanie i odbieranie plików |
 | `volume.js` | pasek głośności |
+| `devices.js` | wybór mikrofonu, głośnika i kamery |
+| `cleaner.js`, `cleaner-worklet.js` | usuwanie głosów z rozmowy z dźwięku streama |
 | `soundboard.js` | klawisze soundboardu i własne dźwięki |
 | `chat.js` | czat i jego zaszyfrowana historia |
 | `sounds.js` | dzwonek, sygnały i wbudowane dźwięki soundboardu, tworzone w przeglądarce bez plików dźwiękowych |

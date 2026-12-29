@@ -4,7 +4,10 @@ import { settings } from "./settings.js";
 export const context = new AudioContext();
 export const master = context.createGain();
 master.gain.value = 0.5;
-master.connect(context.destination);
+// Wspólne wyjście: wszystko, co gra Dzwonek przez Web Audio. Stream z dźwiękiem komputera odejmuje to od siebie.
+export const speaker = context.createGain();
+speaker.connect(context.destination);
+master.connect(speaker);
 
 export const unlock = () => context.resume();
 
@@ -45,10 +48,11 @@ const effects = {
   off: () => tone(440, 0, 0.12, { slideTo: 300 }),
   on: () => tone(330, 0, 0.12, { slideTo: 480 }),
   message: () => { tone(880, 0, 0.09, { volume: 0.18 }); tone(1175, 0.07, 0.12, { volume: 0.18 }); },
+  test: () => { tone(392, 0, 0.3, { volume: 0.5 }); tone(523, 0.25, 0.3, { volume: 0.5 }); tone(659, 0.5, 0.5, { volume: 0.5 }); },
   stream: () => { tone(587, 0, 0.12); tone(740, 0.08, 0.12); tone(988, 0.16, 0.22); },
 };
 
-export const effect = (name) => settings.sounds && effects[name]();
+export const effect = (name) => (settings.sounds || name === "test") && effects[name]();
 
 let ringTimer;
 export function ring(kind) {

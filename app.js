@@ -1,11 +1,13 @@
 import { createChat } from "./chat.js";
+import { cleanSound } from "./cleaner.js";
 import { isSecret, openRoom, randomId } from "./crypto.js";
+import { chooseDevice, defaultLabel, findDevice, listDevices, namesHidden, openInput } from "./devices.js";
 import { MAX_FILE, canReceive, dropIncoming, fileConfirmed, onFileData, sendFiles } from "./files.js";
 import { Link } from "./link.js";
 import { Mailbox } from "./mqtt.js";
 import { AVATARS, COLORS, icon, paintAvatar, save, settings } from "./settings.js";
 import { createSoundboard } from "./soundboard.js";
-import { context, effect, ring, stopRinging, unlock } from "./sounds.js";
+import { context, effect, ring, speaker, stopRinging, unlock } from "./sounds.js";
 import { volumeControl } from "./volume.js";
 
 const $ = (id) => document.getElementById(id);
@@ -406,12 +408,12 @@ const soundboard = createSoundboard({ everyone: links, silent: () => me.deaf, to
 
 /* ---------- wchodzenie do rozmowy i wychodzenie ---------- */
 
-const deviceId = (id) => (id ? { deviceId: { ideal: id } } : {});
-
 async function openMicrophone() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: settings.echo, noiseSuppression: settings.noise, autoGainControl: settings.gain, ...deviceId(settings.micId) } });
-    return stream.getAudioTracks()[0];
+    const { track, missing } = await openInput("audio", "micId", { echoCancellation: settings.echo, noiseSuppression: settings.noise, autoGainControl: settings.gain });
+    if (missing) toast(`Nie widzę mikrofonu „${settings.labels.micId || "wybranego w ustawieniach"}”. Używam: ${track.label}.`);
+    useSpeaker(); // zgoda na mikrofon odblokowuje też wybór głośnika
+    return track;
   } catch (error) {
     const reasons = {
       NotAllowedError: "Przeglądarka nie ma zgody na mikrofon. Kliknij ikonę obok adresu strony i zezwól na mikrofon.",
@@ -423,18 +425,40 @@ async function openMicrophone() {
 }
 
 async function attachMicrophone(current) {
+  const turn = (current.micTurn = (current.micTurn ?? 0) + 1);
   const mic = await openMicrophone();
-  if (current !== voice) {
+  if (current !== voice || turn !== current.micTurn) { // w międzyczasie wybrano już inny
     mic.stop();
-    return false;
+    return current === voice && Boolean(current.mic);
   }
   current.mic?.stop();
   current.meter?.close();
   current.mic = mic;
   current.meter = createMeter(mic);
-  mic.onended = () => toast("Mikrofon został odłączony. Inni Cię nie słyszą.");
+  current.usual = settings.micId ? "" : await defaultLabel("micId");
+  mic.onended = () => current === voice && current.mic === mic && changeMicrophone(current);
   updateMicrophone();
+  showMicrophone();
   return true;
+}
+
+// Wymienia mikrofon w trwającej rozmowie.
+async function changeMicrophone(current) {
+  try {
+    if (await attachMicrophone(current)) await Promise.all(links().filter((link) => link.code).map((link) => link.voice.sender.replaceTrack(current.mic)));
+  } catch (error) { toast(`${error.message} Inni Cię nie słyszą.`); }
+}
+
+// Podłączono albo odłączono słuchawki, albo zmieniło się urządzenie domyślne w systemie.
+async function devicesChanged() {
+  if ($("settings").open) await showDevices();
+  await useSpeaker();
+  const current = voice;
+  if (!current?.mic) return;
+  const wanted = settings.micId && (await findDevice("micId"));
+  const used = current.mic.getSettings().deviceId;
+  const moved = settings.micId ? wanted && wanted.deviceId !== used : current.usual !== (await defaultLabel("micId"));
+  if (current === voice && moved) await changeMicrophone(current);
 }
 
 // Wchodzimy do rozmowy. Gdy nikogo w niej nie ma, dzwonimy do wszystkich obecnych.
@@ -521,6 +545,7 @@ function clearVoice() {
   old.meter?.close();
   old.camera?.stop();
   old.screen?.getTracks().forEach((track) => track.stop());
+  old.cleaner?.stop?.();
   old.wakeLock?.release().catch(() => {});
   Object.assign(me, { camera: false, screen: false, streamSound: false });
   streamOutput.attach(null);
@@ -686,11 +711,12 @@ function showStream({ link }) {
 /* ---------- głośność ---------- */
 
 // Do 100% gra zwykły element audio, bo wtedy najlepiej działa usuwanie echa. Powyżej 100% wzmacnia Web Audio.
+// Web Audio gra też wtedy, gdy wysyłamy dźwięk komputera: musimy wtedy wiedzieć dokładnie, co z niego odjąć.
 class Output {
   constructor(element, percent) {
     Object.assign(this, { element, percent });
     element.autoplay = true;
-    element.setSinkId?.(settings.speakerId).catch(() => {});
+    if (settings.speakerId) element.setSinkId?.(settings.speakerId).catch(() => {}); // błąd pokaże useSpeaker
   }
 
   attach(track) {
@@ -702,11 +728,11 @@ class Output {
 
   apply() {
     const percent = this.percent();
-    const boosted = percent > 100 && this.element.srcObject;
+    const boosted = (percent > 100 || voice?.cleaner) && this.element.srcObject;
     if (boosted && !this.source) {
       this.source = context.createMediaStreamSource(this.element.srcObject);
       this.boost = context.createGain();
-      this.source.connect(this.boost).connect(context.destination);
+      this.source.connect(this.boost).connect(speaker);
     }
     this.element.volume = Math.min(percent, 100) / 100;
     this.element.muted = me.deaf || Boolean(boosted);
@@ -717,8 +743,17 @@ class Output {
 const streamOutput = new Output($("remote-screen-sound"), () => settings.streamVolume);
 const outputs = () => [streamOutput, ...everyone().map(({ output }) => output)];
 
-function useSpeaker() {
-  for (const target of [...outputs().map(({ element }) => element), context]) target.setSinkId?.(settings.speakerId).catch(() => {});
+let silentSpeaker = "";
+
+async function useSpeaker() {
+  const id = settings.speakerId && ((await findDevice("speakerId"))?.deviceId ?? "");
+  const targets = [...outputs().map(({ element }) => element), context].filter((target) => target.setSinkId);
+  const results = await Promise.allSettled(targets.map((target) => target.setSinkId(id)));
+  const lost = settings.speakerId && (!id || results.some(({ status }) => status === "rejected")) ? settings.speakerId : "";
+  // Bez zgody na mikrofon przeglądarka nie pokazuje głośników, więc wtedy jeszcze nie wiadomo, czy go brakuje.
+  if (lost && (await namesHidden())) return;
+  if (lost && lost !== silentSpeaker) toast(`Nie widzę głośnika „${settings.labels.speakerId || "wybranego w ustawieniach"}”. Dźwięk idzie do domyślnego.`);
+  silentSpeaker = lost;
 }
 
 /* ---------- mikrofon i mówienie ---------- */
@@ -829,8 +864,8 @@ function describe(link, stats, type) {
 
 /* ---------- ekran ---------- */
 
-// Tylko nowsze przeglądarki potrafią wyciąć z dźwięku komputera głos rozmówcy. Bez tego słyszałby sam siebie.
-const canShareSystemSound = navigator.mediaDevices?.getSupportedConstraints?.().restrictOwnAudio === true;
+// Dźwięk okna i całego komputera czyścimy z głosów sami (cleaner.js), więc nie zależy to od przeglądarki.
+const canShareSystemSound = "AudioWorkletNode" in window;
 
 const streamSize = (height) => ({
   width: { ideal: Math.round((height * 16) / 9), max: Math.round((height * 16) / 9) },
@@ -868,7 +903,32 @@ async function startScreen() {
     if (error.name !== "NotAllowedError") toast("Nie udało się udostępnić ekranu.");
     return;
   }
-  if (current !== voice || current.screen) return stream.getTracks().forEach((track) => track.stop());
+  if (current !== voice || current.screen || current.cleaner) return stream.getTracks().forEach((track) => track.stop());
+  const [raw] = stream.getAudioTracks();
+  // Karta przeglądarki ma tylko swój dźwięk. Okno i cały ekran niosą też głosy z Dzwonka, więc trzeba je odjąć.
+  if (raw && stream.getVideoTracks()[0].getSettings().displaySurface !== "browser") {
+    current.cleaner = true; // od teraz głosy grają przez Web Audio
+    for (const output of outputs()) output.apply();
+    let cleaner = null;
+    try {
+      cleaner = await cleanSound(raw);
+    } catch (error) {
+      console.warn(error);
+      toast("Nie udało się usunąć głosów z dźwięku komputera, więc stream idzie bez dźwięku.");
+    }
+    if (current !== voice || current.screen || stream.getVideoTracks()[0].readyState === "ended") {
+      cleaner?.stop();
+      raw.stop();
+      if (current === voice) current.cleaner = null;
+      for (const output of outputs()) output.apply();
+      return stream.getTracks().forEach((track) => track.stop());
+    }
+    stream.removeTrack(raw);
+    if (cleaner) stream.addTrack(cleaner.track);
+    else raw.stop();
+    current.cleaner = cleaner && { stop() { raw.stop(); cleaner.stop(); } };
+    if (!cleaner) for (const output of outputs()) output.apply();
+  }
   current.screen = stream;
   current.height = Number(settings.resolution);
   current.slow = -3;
@@ -936,6 +996,9 @@ function stopScreen() {
   if (!voice?.screen) return;
   voice.screen.getTracks().forEach((track) => track.stop());
   voice.screen = null;
+  voice.cleaner?.stop?.();
+  voice.cleaner = null;
+  for (const output of outputs()) output.apply();
   Object.assign(me, { screen: false, streamSound: false });
   $("share-info").textContent = "";
   shareAgain();
@@ -959,13 +1022,13 @@ async function toggleCamera() {
 }
 
 async function startCamera(current) {
-  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...deviceId(settings.cameraId) } });
-  const [track] = stream.getVideoTracks();
+  const { track, missing } = await openInput("video", "cameraId", { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } });
+  if (missing) toast(`Nie widzę wybranej kamery. Używam: ${track.label}.`);
   if (current !== voice) return track.stop();
   current.camera?.stop();
   current.camera = track;
   track.onended = () => current === voice && current.camera === track && stopCamera(current);
-  $("local-camera").srcObject = stream;
+  $("local-camera").srcObject = new MediaStream([track]);
   me.camera = true;
   await Promise.all(links().filter((link) => link.code).map(sendCamera));
   tellEveryone();
@@ -998,18 +1061,24 @@ async function openSettings() {
   showColors();
   showAvatars();
   $("settings").showModal();
-  await listDevices();
+  await showDevices();
+  if (!(await namesHidden())) return;
+  // Bez zgody na mikrofon przeglądarka ukrywa listę urządzeń, więc prosimy o nią od razu i zaraz wyłączamy mikrofon.
+  try {
+    (await openMicrophone()).stop();
+    await showDevices();
+  } catch (error) { $("mic-used").textContent = error.message; }
 }
 
-async function listDevices() {
-  const devices = await navigator.mediaDevices.enumerateDevices();
-  $("speaker-row").hidden = !("setSinkId" in HTMLMediaElement.prototype);
-  for (const [setting, kind] of [["micId", "audioinput"], ["speakerId", "audiooutput"], ["cameraId", "videoinput"]]) {
-    const found = devices.filter((device) => device.kind === kind && device.deviceId && !["default", "communications"].includes(device.deviceId));
-    const select = $(`set-${setting}`);
-    select.replaceChildren(new Option("Domyślne", ""), ...found.map((device, i) => new Option(device.label || `Urządzenie ${i + 1}`, device.deviceId)));
-    select.value = found.some((device) => device.deviceId === settings[setting]) ? settings[setting] : "";
-  }
+async function showDevices() {
+  $("speaker-row").hidden = $("speaker-test").hidden = !("setSinkId" in HTMLMediaElement.prototype);
+  await listDevices({ micId: $("set-micId"), speakerId: $("set-speakerId"), cameraId: $("set-cameraId") });
+  showMicrophone();
+}
+
+function showMicrophone() {
+  const used = micTest?.track ?? voice?.mic;
+  $("mic-used").textContent = used ? `Teraz działa: ${used.label}` : "";
 }
 
 const showTalkKey = () => {
@@ -1080,17 +1149,14 @@ async function changeSetting({ target }) {
     save({ name: target.value.trim() });
     return profileChanged();
   }
-  save({ [key]: target.type === "checkbox" ? target.checked : target.value });
-  if (key === "speakerId") useSpeaker();
+  if (["micId", "speakerId", "cameraId"].includes(key)) await chooseDevice(key, target.value);
+  else save({ [key]: target.type === "checkbox" ? target.checked : target.value });
+  if (key === "speakerId") await useSpeaker();
   if (key === "pushToTalk") { showTalkKey(); updateMicrophone(); }
   const current = voice;
   if (["micId", "echo", "noise", "gain"].includes(key)) {
     if (micTest) { stopMicTest(); await startMicTest(); }
-    if (current?.mic) {
-      try {
-        if (await attachMicrophone(current)) await Promise.all(links().filter((link) => link.code).map((link) => link.voice.sender.replaceTrack(current.mic)));
-      } catch (error) { toast(error.message); }
-    }
+    if (current?.mic) await changeMicrophone(current);
   }
   if (key === "cameraId" && current?.camera) await startCamera(current).catch(() => toast("Nie udało się włączyć tej kamery."));
 }
@@ -1103,7 +1169,7 @@ async function startMicTest() {
     micTest = { track, meter, timer: setInterval(() => ($("mic-level").value = Math.min(1, meter.read() * 6)), 60) };
     $("mic-test").textContent = "Zakończ sprawdzanie";
     if (!$("settings").open) stopMicTest();
-    else await listDevices(); // po zgodzie na mikrofon przeglądarka podaje nazwy urządzeń
+    else await showDevices(); // po zgodzie na mikrofon przeglądarka podaje nazwy urządzeń
   } catch (error) { toast(error.message); }
   $("mic-test").disabled = false;
 }
@@ -1114,6 +1180,7 @@ function stopMicTest() {
   micTest.track.stop();
   micTest.meter.close();
   micTest = null;
+  showMicrophone();
   $("mic-level").value = 0;
   $("mic-test").textContent = "Sprawdź mikrofon";
 }
@@ -1196,6 +1263,7 @@ function start() {
     pip: () => $("remote-screen").requestPictureInPicture().catch(() => toast("Małe okno nie działa w tej przeglądarce.")),
     "toggle-chat": () => openChat(!settings.chatOpen), "close-chat": () => openChat(false),
     "open-settings": openSettings, "mic-test": () => (micTest ? stopMicTest() : startMicTest()),
+    "speaker-test": () => effect("test"),
     "talk-key": () => { choosingKey = true; $("talk-key").textContent = "Naciśnij klawisz…"; },
   };
   for (const [id, action] of Object.entries(clicks)) $(id).addEventListener("click", action);
@@ -1203,6 +1271,7 @@ function start() {
   $("start").addEventListener("submit", enter);
   $("share-dialog").addEventListener("change", changeStream);
   $("settings").addEventListener("change", changeSetting);
+  navigator.mediaDevices.addEventListener?.("devicechange", () => devicesChanged().catch(console.warn));
   $("own-avatar").addEventListener("click", () => $("avatar-file").click());
   $("avatar-file").addEventListener("change", ownAvatar);
   $("settings").addEventListener("close", () => { stopMicTest(); choosingKey = false; });
